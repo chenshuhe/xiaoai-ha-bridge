@@ -1,4 +1,4 @@
-# 小爱同学 → Home Assistant 语音桥接器
+# 小爱同学 ✖️ Home Assistant 语音桥接器
 
 让**小米小爱智能音箱**通过语音控制 **Home Assistant** 中的设备。只需说出自然语言指令，桥接器自动将语音匹配为 HA 服务调用。
 
