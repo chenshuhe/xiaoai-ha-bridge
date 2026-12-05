@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ──────────────── 常量 ────────────────
-VERSION = "3.12.5"
+VERSION = "3.12.6"
 CONFIG_PATH = Path("config/config.yaml")
 LOG_PATH = Path("logs/bridge.log")
 TOKEN_PATH = Path("config/.mi.token")
@@ -98,20 +98,31 @@ def _patch_miservice_login() -> None:
         return
 
     async def _login(self, sid):
+        global _login_blocked_until, _login_block_reason
         from miservice.miaccount import get_random as _get_random
+
+        # 熔断：passToken 失效后连着重登，只会让小米继续轮换/踢会话，
+        # 调用方应该走「复用已有会话」或提示用户扫码。
+        wait = _login_blocked_until - time.monotonic()
+        if wait > 0:
+            raise Exception(
+                f"登录已临时熔断 {int(wait)}s（上次失败：{_login_block_reason}）；"
+                f"请到 Web 配置页重新扫码登录"
+            )
 
         if not self.token:
             self.token = {"deviceId": _get_random(16).upper()}
         try:
             resp = await self._serviceLogin(f"serviceLogin?sid={sid}&_json=true")
             if resp["code"] != 0:
-                if self.token.get("passToken"):
+                if self.token.get("passToken") or not getattr(self, "_bridge_allow_password", False):
                     # passToken 失效时不再走密码登录：当前小米要求短信验证，
-                    # 密码尝试会触发风控，且响应缺 userId 会抛 KeyError: 'userId'。
+                    # 密码尝试会触发风控，且会把手机米家 App 的登录踢掉。
                     raise Exception(
                         f"passToken 已失效（code={resp.get('code')}: "
                         f"{resp.get('description')}），请到 Web 配置页重新扫码登录"
                     )
+                log.warning("⚠️ 使用密码登录小米账号（可能触发风控），建议改用扫码登录")
                 data = {
                     "_json": "true",
                     "qs": resp["qs"],
@@ -125,8 +136,23 @@ def _patch_miservice_login() -> None:
                 if resp["code"] != 0:
                     raise Exception(resp)
 
+            # 小米有时把轮换后的 passToken 只塞进 Set-Cookie、不放回 body。
+            # 抓一次 Cookie 兜底；抓不到就沿用旧值，别让整次播报因为 KeyError 崩掉。
+            pass_token = resp.get("passToken") or ""
+            if not pass_token:
+                pass_token = self.token.get("passToken") or ""
+            if not resp.get("passToken"):
+                jar_token = _pass_token_from_jar(self.session)
+                if jar_token:
+                    pass_token = jar_token
+                    log.warning("登录响应未返回 passToken，已从 Cookie 补抓（%s…）", _tok_hash(jar_token))
+            if not resp.get("userId"):
+                raise KeyError("userId")
+            if not pass_token:
+                raise KeyError("passToken")
+
             self.token["userId"] = resp["userId"]
-            self.token["passToken"] = resp["passToken"]
+            self.token["passToken"] = pass_token
 
             serviceToken = await self._securityTokenService(
                 resp["location"], resp["nonce"], resp["ssecurity"]
@@ -140,14 +166,21 @@ def _patch_miservice_login() -> None:
                     _save_auth_and_token(self)
                 except Exception as e:
                     log.warning("登录成功后同步 auth.json 失败: %s", e)
+            _login_blocked_until = 0.0
+            _login_block_reason = ""
             return True
         except KeyError as e:
-            # 响应里没有 userId：多半是被要求短信/验证码，密码登录走不通
+            # 响应里没有 userId/passToken：多半是被要求短信/验证码，密码登录走不通
+            _login_blocked_until = time.monotonic() + _LOGIN_COOLDOWN
+            _login_block_reason = f"响应缺少 {e}"
             log.error("小米账号登录失败: 响应缺少 %s（账号可能被要求短信/验证码，请扫码登录）", e)
             return False
         except Exception as e:
             # 刻意不清空 token、不删除 .mi.token：上游的删除行为会让后续
             # 播报连"拿旧凭据重试"的机会都没有，还会连带 auth.json 一起变旧。
+            if "熔断" not in str(e):
+                _login_blocked_until = time.monotonic() + _LOGIN_COOLDOWN
+                _login_block_reason = str(e)[:120]
             log.error("小米账号登录失败: %s", e)
             return False
 
@@ -215,6 +248,15 @@ _bridge_task: asyncio.Task | None = None
 _bridge_session: aiohttp.ClientSession | None = None
 # 运行中的规则解析器：保存意图规则后直接热更新，不必重启桥接器
 _active_parser: "IntentParser | None" = None
+
+# 进程内唯一的小米会话（MiNAService）。事件播报、/api/tts 都复用它，
+# 只有确实没有可复用会话时才登录。小米每次 serviceLogin 都会轮换 passToken
+# 并踢掉其它客户端，反复登录正是「用一阵子就掉登录」的根源。
+_live_na: "Any | None" = None
+_fallback_session: aiohttp.ClientSession | None = None
+_LOGIN_COOLDOWN = 600.0        # 登录失败后的熔断时长（秒）
+_login_blocked_until = 0.0
+_login_block_reason = ""
 
 
 # ──────────────── 配置 ────────────────
@@ -632,6 +674,24 @@ def _cookie_pass_token(cookie_text: str) -> str:
         return ""
 
 
+def _pass_token_from_jar(session) -> str:
+    """从 aiohttp 会话的 Cookie 罐里找 passToken。
+
+    小米在某些登录场景只通过 Set-Cookie 下发轮换后的 passToken，body 里没有。
+    找不到就返回空串，调用方沿用旧值即可。
+    """
+    jar = getattr(session, "cookie_jar", None)
+    if jar is None:
+        return ""
+    try:
+        for morsel in jar:
+            if morsel.key == "passToken" and morsel.value:
+                return morsel.value
+    except Exception:
+        return ""
+    return ""
+
+
 def _has_mina_session(token: dict | None) -> bool:
     """token 里是否带着可复用的 micoapi 会话（ssecurity + serviceToken）。"""
     if not isinstance(token, dict):
@@ -694,6 +754,7 @@ def _set_token(account, cfg: dict):
 
 def _save_auth_and_token(account) -> None:
     """登录成功后保存 auth.json 和 .mi.token（参考 xiaomusic）"""
+    global _live_na
     if not hasattr(account, 'token') or not account.token:
         return
     prev_pass = ""
@@ -732,6 +793,15 @@ def _save_auth_and_token(account) -> None:
                  len(micoapi[1]) if len(micoapi) > 1 and micoapi[1] else 0)
     except Exception as e:
         log.warning("保存 .mi.token 失败: %s", e)
+
+    # 让进程内共用会话立刻用上新凭据，避免「文件是新的、内存还是旧的」
+    try:
+        if _live_na is not None and getattr(_live_na, "account", None) is not account:
+            live = dict(getattr(_live_na.account, "token", None) or {})
+            live.update({k: v for k, v in account.token.items() if v})
+            _live_na.account.token = live
+    except Exception:
+        pass
 
 
 def _load_login_token() -> dict:
@@ -811,6 +881,66 @@ def _has_xiaomi_credentials(cfg: dict) -> bool:
         except Exception:
             pass
     return False
+
+
+def _refresh_live_token(cfg: dict) -> None:
+    """把磁盘上的最新凭据合并回进程内共用会话。
+
+    别处（搜索设备 / 扫码 / 另一进程）登录成功后 passToken 会轮换，
+    内存里那份就成了废纸；这里只覆盖登录身份字段，保留 micoapi 会话。
+    """
+    global _live_na
+    if _live_na is None:
+        return
+    account = getattr(_live_na, "account", None)
+    if account is None:
+        return
+    token = dict(getattr(account, "token", None) or {})
+    for k, v in _read_json_dict(TOKEN_PATH).items():
+        token.setdefault(k, v)
+    auth = _read_json_dict(AUTH_PATH)
+    for k in ("passToken", "userId", "deviceId"):
+        if auth.get(k):
+            token[k] = auth[k]
+    account.token = token
+
+
+async def _shared_mina(cfg: dict):
+    """返回进程内共用的小米会话（MiNAService）。
+
+    优先复用 bridge_loop 里已经验证过的会话，其次用 .mi.token 里的
+    micoapi（ssecurity + serviceToken）直接建会话——两条路都不会调用
+    serviceLogin，因此不会轮换 passToken，也不会把手机米家 App 踢下线。
+    只有确实没有可复用会话时才登录一次（passToken 登录）。
+    """
+    global _live_na, _fallback_session
+    from miservice import MiAccount, MiNAService
+
+    if _live_na is not None:
+        if _has_mina_session(getattr(getattr(_live_na, "account", None), "token", None)):
+            return _live_na
+        _live_na = None
+
+    if _bridge_session is not None and not _bridge_session.closed:
+        session = _bridge_session
+    else:
+        if _fallback_session is None or _fallback_session.closed:
+            _fallback_session = aiohttp.ClientSession()
+        session = _fallback_session
+
+    mi_cfg = cfg.get("xiaomi", {})
+    account = MiAccount(session, mi_cfg.get("username") or "",
+                        mi_cfg.get("password") or "", str(TOKEN_PATH))
+    _set_token(account, cfg)
+    if not _has_mina_session(account.token) and account.token.get("passToken"):
+        # 没有会话可复用时才登录；password 登录在这里是禁止的（见 _login 补丁）
+        try:
+            await account.login("micoapi")
+        except Exception as e:
+            log.warning("共用会话登录失败: %s", e)
+    na = MiNAService(account)
+    _live_na = na
+    return na
 
 
 # ──────────────── 邮件通知（小米账号掉线提醒） ────────────────
@@ -954,7 +1084,7 @@ async def _get_latest_ask_from_xiaoai(session: aiohttp.ClientSession, device_id:
 
 
 async def bridge_loop():
-    global _bridge_session, _active_parser
+    global _bridge_session, _active_parser, _live_na
     cfg = load_config()
     mi_cfg = cfg.get("xiaomi", {})
     ha_cfg = cfg.get("homeassistant", {})
@@ -1084,14 +1214,15 @@ async def bridge_loop():
                 except Exception as e:
                     log.warning("Cookie 注入失败: %s", e)
 
-        # 尝试3: 密码登录（会触发 SMS 验证）
-        if not logged_in:
-            log.info("尝试密码登录...")
+        # 尝试3: 纯账号密码配置（本地没有任何 passToken）才允许密码登录。
+        # 有 passToken 却去密码登录，会被小米当成新登录：触发风控、轮换 passToken，
+        # 并把手机米家 App 的登录踢掉——这就是「频繁掉线」的直接来源。
+        if not logged_in and not account.token.get("passToken") and mi_cfg.get("password"):
+            log.info("尝试密码登录（本地没有 passToken，属纯账号密码配置）...")
             try:
-                # miservice 补丁在 passToken 失效时不会清空 token（那样会把凭据
-                # 一起弄丢）。密码登录必须显式丢掉失效的 passToken，否则会被
-                # 补丁的"passToken 存在就不走密码"规则拦住。
-                account.token = {"deviceId": get_random(16).upper()}
+                account.token = {"deviceId": (account.token.get("deviceId")
+                                              or get_random(16).upper())}
+                account._bridge_allow_password = True
                 ok = await account.login("micoapi")
                 if ok:
                     logged_in = True
@@ -1116,6 +1247,8 @@ async def bridge_loop():
                  "，本轮复用已有会话，未重新登录" if reused_session else "")
         if na is None:
             na = MiNAService(account)
+        # 进程内共用会话：事件播报 / /api/tts 直接复用它，不再各自登录
+        _live_na = na
 
         # 获取设备列表
         try:
@@ -1494,62 +1627,51 @@ _event_logger.setLevel(logging.INFO)
 if not _event_logger.handlers:
     _event_logger.addHandler(logging.FileHandler(EVENT_LOG_PATH, encoding="utf-8"))
 
-# 事件监听 TTS 的缓存实例（避免每次播报都重新登录/获取设备）
-_tts_na = None          # MiNAService 实例
-_tts_na_session = None  # 共享 aiohttp session
+# 事件监听 TTS 只用进程内共用会话（见 _shared_mina），不再单独登录小米账号
 _tts_device_id = ""     # 音箱 deviceID
 _tts_lock = asyncio.Lock()
 
 
 async def _xiaomi_tts(text: str) -> bool:
-    """用小爱音箱播报文字（复用 /api/tts 的逻辑，带实例缓存与互斥锁）"""
-    global _tts_na, _tts_na_session, _tts_device_id
+    """用小爱音箱播报文字。
+
+    复用进程内共用会话（见 _shared_mina），正常情况下**不会**触发小米登录，
+    因此不会轮换 passToken、也不会把手机米家 App 踢下线。失败时才重读一次
+    凭据文件再试一次（别处登录成功后 passToken 会轮换）。
+    """
+    global _tts_device_id
     cfg = load_config()
     mi_cfg = cfg.get("xiaomi", {})
     if not _has_xiaomi_credentials(cfg):
         log.error("事件监听 TTS 失败: 小米账号未登录，请扫码登录")
         return False
     async with _tts_lock:
-        try:
-            from miservice import MiAccount, MiNAService
-            from miservice.miaccount import get_random
+        for attempt in (0, 1):
+            try:
+                na = await _shared_mina(cfg)
+                # 获取/复用音箱 device_id（优先用配置指定）
+                if not _tts_device_id:
+                    device_id = mi_cfg.get("device_id", "") or mi_cfg.get("device_did", "")
+                    if not device_id:
+                        devices = await na.device_list()
+                        if devices:
+                            device_id = devices[0].get("deviceID", "")
+                    _tts_device_id = device_id
 
-            if _tts_na is None:
-                if _tts_na_session is None or _tts_na_session.closed:
-                    _tts_na_session = aiohttp.ClientSession()
-                token_path = CONFIG_PATH.parent / ".mi.token"
-                token = _load_login_token() or {"deviceId": get_random(16).upper()}
-                account = MiAccount(_tts_na_session, mi_cfg.get("username") or "",
-                                    mi_cfg.get("password") or "", str(token_path))
-                account.token = token
-                _tts_na = MiNAService(account)
-            else:
-                # 别处登录成功后 passToken 会轮换，缓存账号里的旧 token 会立刻失效
-                fresh = _load_login_token()
-                cached = getattr(_tts_na.account, "token", None) or {}
-                if fresh.get("passToken") and fresh.get("passToken") != cached.get("passToken"):
-                    _tts_na.account.token = fresh
-
-            # 获取/复用音箱 device_id（优先用配置指定）
-            if not _tts_device_id:
-                device_id = mi_cfg.get("device_id", "") or mi_cfg.get("device_did", "")
-                if not device_id:
-                    devices = await _tts_na.device_list()
-                    if devices:
-                        device_id = devices[0].get("deviceID", "")
-                _tts_device_id = device_id
-
-            await _tts_na.text_to_speech(_tts_device_id, text)
-            log.info("🎙️ TTS 播报: %s", text)
-            _event_logger.info("TTS 播报: %s", text)
-            return True
-        except Exception as e:
-            log.error("事件监听 TTS 播报失败: %s", e)
-            _event_logger.error("TTS 播报失败: %s", e)
-            # 失败时重置缓存，下次调用重新初始化
-            _tts_na = None
-            _tts_device_id = ""
-            return False
+                await na.text_to_speech(_tts_device_id, text)
+                log.info("🎙️ TTS 播报: %s", text)
+                _event_logger.info("TTS 播报: %s", text)
+                return True
+            except Exception as e:
+                if attempt == 0:
+                    log.warning("事件 TTS 失败（%s），刷新凭据后重试一次", e)
+                    _refresh_live_token(cfg)
+                    continue
+                log.error("事件监听 TTS 播报失败: %s", e)
+                _event_logger.error("TTS 播报失败: %s", e)
+                _tts_device_id = ""
+                return False
+    return False
 
 
 class EventMonitorEngine:
@@ -2255,6 +2377,17 @@ async def test_xiaomi(req: TestXiaomiRequest):
 
     s = aiohttp.ClientSession()
     try:
+        # 扫码用户（本地已有 passToken）不要走密码登录：小米当前对密码登录
+        # 要求短信验证，尝试密码只会触发风控、并把已登录的手机端踢下线。
+        if (sources.get("auth_json", {}).get("passToken")
+                or sources.get("mi_token", {}).get("passToken")):
+            msg = "已保存的 passToken / Cookie 均不可用，请重新扫码登录"
+            record("password", False, "跳过密码登录（本地已有扫码凭据，密码登录已不可用）")
+            log.warning("⏭️ [搜索设备] 方式2 跳过密码登录：本地已有扫码凭据，密码登录会触发风控")
+            _set_xiaomi_health(False, msg)
+            return {"ok": False, "msg": msg,
+                    "hint": "请打开配置页 → 小米账号 → 生成二维码，用米家 App 扫码登录。",
+                    "diag": diag}
         account = MiAccount(s, username, password, None)
         if not account.token or not isinstance(account.token, dict):
             account.token = {'deviceId': get_random(16).upper()}
@@ -3945,32 +4078,22 @@ async def tts_speak(req: TTSRequest):
     """让小爱音箱播报指定文字"""
     cfg = load_config()
     mi_cfg = cfg.get("xiaomi", {})
-    
+
     if not _has_xiaomi_credentials(cfg):
         raise HTTPException(400, "小米账号未登录，请打开配置页扫码登录")
-    
+
     try:
-        from miservice import MiAccount, MiNAService
-        from miservice.miaccount import get_random
-        
-        token_path = CONFIG_PATH.parent / ".mi.token"
-        async with aiohttp.ClientSession() as session:
-            token = _load_login_token() or {"deviceId": get_random(16).upper()}
-            
-            account = MiAccount(session, mi_cfg.get("username") or "", mi_cfg.get("password") or "", str(token_path))
-            account.token = token
-            
-            na = MiNAService(account)
+        # 复用进程内共用会话，不重新登录（登录会轮换 passToken、踢掉手机端）
+        na = await _shared_mina(cfg)
+        device_id = (mi_cfg.get("device_id", "") or mi_cfg.get("device_did", "")
+                     or _tts_device_id)
+        if not device_id:
             devices = await na.device_list()
-            
-            device_id = ""
             if devices:
                 device_id = devices[0].get("deviceID", "")
-            
-            await na.text_to_speech(device_id, req.text)
-            log.info("TTS 播报: %s", req.text)
-            
-            return {"ok": True, "msg": f"已播报: {req.text}"}
+        await na.text_to_speech(device_id, req.text)
+        log.info("TTS 播报: %s", req.text)
+        return {"ok": True, "msg": f"已播报: {req.text}"}
     except Exception as e:
         log.error("TTS 播报失败: %s", e)
         raise HTTPException(500, f"TTS 播报失败: {e}")
