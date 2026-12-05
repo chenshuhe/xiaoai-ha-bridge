@@ -206,5 +206,46 @@ class TestRefreshLiveToken(unittest.TestCase):
         bridge._refresh_live_token({"xiaomi": {}})   # 不应抛异常
 
 
+class TestReloadTokenFromFiles(unittest.TestCase):
+    """401 时先换用磁盘上别处登录写下的新会话，别急着拿旧 passToken 重登。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._old_paths = (bridge.AUTH_PATH, bridge.TOKEN_PATH)
+        bridge.AUTH_PATH = self.root / "auth.json"
+        bridge.TOKEN_PATH = self.root / ".mi.token"
+
+    def tearDown(self):
+        bridge.AUTH_PATH, bridge.TOKEN_PATH = self._old_paths
+        self.tmp.cleanup()
+
+    def test_adopts_newer_session_from_disk(self):
+        bridge.TOKEN_PATH.write_text(json.dumps({
+            "passToken": "P-old", "userId": "42", "deviceId": "DEV",
+            "micoapi": ["ss-new", "svc-new"],
+        }), encoding="utf-8")
+        bridge.AUTH_PATH.write_text(json.dumps({
+            "passToken": "P-old", "userId": "42", "deviceId": "DEV",
+        }), encoding="utf-8")
+
+        acct = _Account({"deviceId": "DEV", "passToken": "P-old",
+                         "userId": "42", "micoapi": ["ss-old", "svc-old"]})
+        self.assertTrue(bridge._reload_token_from_files(acct))
+        self.assertEqual(acct.token["micoapi"], ["ss-new", "svc-new"])
+
+    def test_reports_unchanged_when_same(self):
+        bridge.TOKEN_PATH.write_text(json.dumps({
+            "passToken": "P1", "userId": "42", "deviceId": "DEV",
+            "micoapi": ["ss", "svc"],
+        }), encoding="utf-8")
+        bridge.AUTH_PATH.write_text(json.dumps({
+            "passToken": "P1", "userId": "42", "deviceId": "DEV",
+        }), encoding="utf-8")
+        acct = _Account({"deviceId": "DEV", "passToken": "P1",
+                         "userId": "42", "micoapi": ["ss", "svc"]})
+        self.assertFalse(bridge._reload_token_from_files(acct))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ──────────────── 常量 ────────────────
-VERSION = "3.12.6"
+VERSION = "3.12.7"
 CONFIG_PATH = Path("config/config.yaml")
 LOG_PATH = Path("logs/bridge.log")
 TOKEN_PATH = Path("config/.mi.token")
@@ -209,6 +209,10 @@ def _patch_miservice_login() -> None:
                     resp = await r.text()
             if status == 401 and relogin:
                 log.warning("Auth error on request %s, relogin...", url)
+                # 别处（搜索设备/扫码/另一进程）登录成功会把磁盘上的会话换成新的，
+                # 服务端随之作废旧 serviceToken。先同步磁盘凭据，仍有 401 才走重登。
+                if _reload_token_from_files(self) and sid in self.token:
+                    return await _mi_request(self, sid, url, data, headers, False)
                 # 关键：保留登录凭据，别让 login() 退化成密码登录
                 self.token = {
                     k: self.token[k]
@@ -881,6 +885,34 @@ def _has_xiaomi_credentials(cfg: dict) -> bool:
         except Exception:
             pass
     return False
+
+
+def _drop_live_mina() -> None:
+    """丢弃内存里的活动会话，下次使用时从 .mi.token / auth.json 重建。"""
+    global _live_na
+    _live_na = None
+
+
+def _reload_token_from_files(account) -> bool:
+    """把磁盘上最新的登录凭据合并进 account.token，返回关键字段是否变化。
+
+    别处登录后服务端会让旧 serviceToken 失效；这里同步磁盘上的新会话，
+    让 401 时能先换用新 token，而不是只能拿旧 passToken 重新登录。
+    """
+    token = dict(getattr(account, "token", None) or {})
+    before = {k: token.get(k) for k in ("passToken", "micoapi")}
+    disk = _read_json_dict(TOKEN_PATH)
+    for k, v in disk.items():
+        token.setdefault(k, v)
+    # .mi.token 是每次登录成功后写下的最新副本，会话字段以它为准
+    if _has_mina_session(disk):
+        token["micoapi"] = disk["micoapi"]
+    auth = _read_json_dict(AUTH_PATH)
+    for k in ("passToken", "userId", "deviceId"):
+        if auth.get(k):
+            token[k] = auth[k]
+    account.token = token
+    return before != {k: token.get(k) for k in ("passToken", "micoapi")}
 
 
 def _refresh_live_token(cfg: dict) -> None:
@@ -2248,6 +2280,46 @@ async def test_xiaomi(req: TestXiaomiRequest):
         if extra:
             item.update(extra)
         diag["attempts"].append(item)
+
+    # ── 方式A：复用当前活动会话（不重新登录）──
+    # 搜索设备以前每次都真的 serviceLogin 一次：连续点两下，第二次就会 70016，
+    # 服务端还会把桥接器正在用的会话顶掉——用户看到的就是「点两下就掉线」。
+    # 设备列表本身不需要重新登录，直接用进程内会话即可。
+    try:
+        na_live = await _shared_mina(cfg)
+    except Exception as e:
+        na_live = None
+        log.warning("🔍 [搜索设备] 复用活动会话失败：%s: %s", type(e).__name__, e)
+    if na_live is not None:
+        for attempt in (0, 1):
+            if attempt:
+                # 第二遍：磁盘上可能有别处刚写入的新会话，同步后重建
+                _refresh_live_token(cfg)
+                _drop_live_mina()
+                try:
+                    na_live = await _shared_mina(cfg)
+                except Exception as e:
+                    na_live = None
+                    log.warning("🔍 [搜索设备] 重建活动会话失败：%s: %s", type(e).__name__, e)
+                if na_live is None:
+                    break
+            try:
+                devices_live = await na_live.device_list()
+            except Exception as e:
+                record("live_session", False, f"{type(e).__name__}: {e}")
+                log.warning("❌ [搜索设备] 活动会话 device_list 失败：%s: %s",
+                            type(e).__name__, e)
+                continue
+            record("live_session", True)
+            _set_xiaomi_health(True, "复用当前会话")
+            log.info("✅ [搜索设备] 复用活动会话成功，发现 %d 台设备（%dms，未重新登录）",
+                     len(devices_live or []), int((time.time() - started) * 1000))
+            if not devices_live:
+                return {"ok": True, "msg": "当前会话可用，但未发现小爱音箱设备",
+                        "devices": [], "method": "live_session", "diag": diag}
+            return {"ok": True, "msg": f"发现 {len(devices_live)} 台设备（复用了当前登录态）",
+                    "devices": devices_live, "method": "live_session", "diag": diag}
+        log.warning("❌ [搜索设备] 活动会话不可用，尝试用保存的凭据重新登录")
 
     # ── 方式0：已存 passToken（auth.json / .mi.token）──
     # 注意：这里用临时 token 文件做 MiAccount 的 token_store。

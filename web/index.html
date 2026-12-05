@@ -1207,7 +1207,7 @@ async function searchDevices(){
     const d=await r.json();
     if(d.ok){
       let msg='✓ '+(d.msg||'获取成功');
-      if(d.method)msg+='（方式：'+({passToken:'passToken',cookie:'Cookie',password:'密码'}[d.method]||d.method)+'）';
+      if(d.method)msg+='（方式：'+({live_session:'当前会话',passToken:'passToken',cookie:'Cookie',password:'密码'}[d.method]||d.method)+'）';
       showAlert(a,'ok',msg);
       if(d.devices&&d.devices.length>0)renderDeviceList(d.devices);
       else showAlert(a,'warn','⚠ 账号下没有找到小爱音箱，请先在米家 App 里添加');
