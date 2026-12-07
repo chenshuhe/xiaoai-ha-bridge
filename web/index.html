@@ -2,25 +2,34 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0e1015" id="theme-color-meta">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<meta name="color-scheme" content="dark light">
 <title>小爱 × HA 桥接器</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,300..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<!-- 手机/内网场景：字体异步加载，避免 Google Fonts 不可达时阻塞首屏 -->
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,300..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 /* ═══════════ Reset ═══════════ */
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-html{font-size:14px}
+html{font-size:14px;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{
   font-family:'Inter',system-ui,-apple-system,sans-serif;
   -webkit-font-smoothing:antialiased;
   font-feature-settings:'cv01','ss03','cv05'1;
   line-height:1.5;
   min-height:100vh;
+  overscroll-behavior-y:contain;
   transition:background .4s,color .4s;
 }
 
 /* ═══════════ Theme: Obsidian ═══════════ */
 [data-theme="obsidian"],:root{
+  color-scheme:dark;
   --page-bg:#090a0d;
   --panel-bg:#0e1015;
   --surface-bg:#1a1d23;
@@ -107,6 +116,7 @@ body{
 
 /* ═══════════ Theme: Crystal ═══════════ */
 [data-theme="crystal"]{
+  color-scheme:light;
   --page-bg:#f0f2f5;
   --panel-bg:#ffffff;
   --surface-bg:#f7f8fa;
@@ -141,6 +151,7 @@ body{
 
 /* ═══════════ Theme: Frost ═══════════ */
 [data-theme="frost"]{
+  color-scheme:light;
   --page-bg:#eaeef3;
   --panel-bg:#f5f7fa;
   --surface-bg:#ffffff;
@@ -172,6 +183,7 @@ body{
   background:var(--page-bg);
   color:var(--txt-secondary);
 }
+body.scroll-locked{overflow:hidden}
 ::selection{background:var(--accent-bg);color:var(--accent)}
 ::-webkit-scrollbar{width:5px}
 ::-webkit-scrollbar-track{background:transparent}
@@ -207,7 +219,7 @@ body{
 }
 
 /* ═══════ Layout ═══════ */
-.app-layout{display:flex;min-height:calc(100vh-48px)}
+.app-layout{display:flex;min-height:calc(100vh - 48px)}
 
 /* ═══════ Sidebar ═══════ */
 .sidebar{
@@ -216,7 +228,7 @@ body{
   border-right:1px solid var(--border-subtle);
   padding:12px 8px;
   display:flex;flex-direction:column;
-  height:calc(100vh-48px);position:sticky;top:48px;
+  height:calc(100vh - 48px);position:sticky;top:48px;
   overflow-y:auto;
 }
 .sidebar-section{margin-bottom:2px}
@@ -289,6 +301,12 @@ body{
 .status-dot.ok{background:var(--green);box-shadow:0 0 5px var(--green)}
 .status-dot.err{background:var(--red);box-shadow:0 0 5px var(--red)}
 .status-dot.warn{background:var(--orange);box-shadow:0 0 5px var(--orange)}
+.status-note{
+  margin-top:8px;font-size:10px;line-height:1.5;color:var(--txt-dim);
+  word-break:break-word;
+}
+.status-note.warn{color:var(--orange)}
+.status-note.err{color:var(--red)}
 
 /* ═══════ Main ═══════ */
 .main-content{flex:1;padding:24px 28px;max-width:1160px;overflow-y:auto}
@@ -576,13 +594,173 @@ body{
 /* ── QR ── */
 .qr-box{text-align:center;padding:16px;background:var(--page-bg);border-radius:var(--r-lg);border:1px dashed var(--border-default)}
 
-/* ── Responsive ── */
+/* ═══════ 手机端：底部导航 / 更多面板 ═══════ */
+.mobile-nav{display:none}
+.more-overlay{
+  position:fixed;inset:0;z-index:300;
+  background:rgba(0,0,0,.55);backdrop-filter:blur(2px);
+  display:none;
+}
+.more-overlay.show{display:block}
+.more-sheet{
+  position:absolute;left:0;right:0;bottom:0;
+  background:var(--panel-bg);
+  border-top:1px solid var(--border-default);
+  border-radius:20px 20px 0 0;
+  padding:8px 16px calc(18px + env(safe-area-inset-bottom));
+  max-height:88dvh;overflow-y:auto;
+  transform:translateY(102%);
+  transition:transform .28s cubic-bezier(.22,.61,.36,1);
+  box-shadow:0 -14px 48px rgba(0,0,0,.5);
+}
+.more-overlay.show .more-sheet{transform:translateY(0)}
+.more-handle{width:36px;height:4px;border-radius:2px;background:var(--border-default);margin:2px auto 10px}
+.more-head{display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:600;color:var(--txt-primary);margin-bottom:12px}
+.more-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.more-item{
+  display:flex;align-items:center;gap:10px;
+  min-height:50px;padding:10px 12px;
+  border:1px solid var(--border-default);border-radius:12px;
+  background:var(--surface-bg);color:var(--txt-secondary);
+  font-family:inherit;font-size:13px;font-weight:500;text-align:left;
+  cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+  transition:all .12s;
+}
+.more-item:active{background:var(--active-bg);border-color:var(--border-accent);color:var(--accent)}
+.more-item .mi{font-size:16px;line-height:1;width:20px;text-align:center;opacity:.8}
+.more-section-label{
+  font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--txt-dim);margin:16px 0 8px;
+}
+.more-theme{grid-template-columns:repeat(5,1fr);gap:8px}
+.more-theme .theme-swatch{height:34px}
+.more-status{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.ms-item{
+  display:flex;align-items:center;gap:7px;
+  padding:9px 11px;border-radius:10px;
+  background:var(--surface-bg);border:1px solid var(--border-subtle);
+  min-width:0;
+}
+.ms-key{font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--txt-dim);white-space:nowrap}
+.ms-val{margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--txt-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.more-note{
+  margin-top:10px;font-size:11px;line-height:1.5;color:var(--txt-dim);
+  padding:9px 11px;border-radius:10px;background:var(--surface-bg);
+  border:1px solid var(--border-subtle);word-break:break-word;
+}
+.more-note:empty{display:none}
+.more-note.warn{color:var(--orange);border-color:var(--orange-border,var(--border-subtle))}
+.more-note.err{color:var(--red)}
+.more-foot{text-align:center;font-size:10px;color:var(--txt-dim);margin-top:16px;font-family:'JetBrains Mono',monospace}
+
+/* ═══════ Responsive ═══════ */
 @media(max-width:768px){
+  html{font-size:15px}
+  body{min-height:100dvh}
+  .app-header{height:calc(52px + env(safe-area-inset-top));padding:env(safe-area-inset-top) 14px 0;gap:8px}
+  .app-logo-mark{width:24px;height:24px;font-size:10px}
+  .app-logo-text{font-size:12px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .app-header-right{gap:6px}
+  .badge{padding:2px 8px;font-size:9px}
   .sidebar{display:none}
-  .main-content{padding:16px}
-  .form-grid,.rule-grid{grid-template-columns:1fr}
-  .stat-grid{grid-template-columns:1fr 1fr}
-  .app-header{padding:0 12px}
+  .app-layout{min-height:calc(100dvh - 52px - env(safe-area-inset-top) - 60px)}
+  .main-content{padding:16px 14px calc(80px + env(safe-area-inset-bottom));max-width:none}
+
+  /* 底部导航 */
+  .mobile-nav{
+    display:flex;position:fixed;left:0;right:0;bottom:0;z-index:90;
+    background:var(--panel-bg);
+    border-top:1px solid var(--border-subtle);
+    padding-bottom:env(safe-area-inset-bottom);
+    box-shadow:0 -6px 24px rgba(0,0,0,.18);
+  }
+  .mobile-nav-item{
+    flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+    min-height:56px;padding:6px 2px;
+    border:0;background:none;color:var(--txt-muted);
+    font-family:inherit;font-size:10px;font-weight:500;
+    cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+    transition:color .12s;
+  }
+  .mobile-nav-item .mni{font-size:17px;line-height:1;opacity:.72}
+  .mobile-nav-item.active{color:var(--accent)}
+  .mobile-nav-item.active .mni{opacity:1;filter:drop-shadow(0 0 6px var(--accent-bg))}
+  .mobile-nav-item:active{background:var(--hover-bg)}
+
+  /* 页面通用 */
+  .page-head{margin-bottom:16px}
+  .page-title{font-size:17px}
+  .page-title .icon{width:24px;height:24px}
+  .page-desc{margin-left:0;font-size:12px}
+  .stat-grid{grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+  .stat-card{padding:13px 14px;border-radius:12px}
+  .stat-val{font-size:22px}
+  .card{padding:14px;border-radius:12px;margin-bottom:12px}
+  .card-head{margin-bottom:12px;padding-bottom:10px}
+  .form-grid,.rule-grid{grid-template-columns:minmax(0,1fr)}
+  .form-grid>*,.rule-grid>*{min-width:0}
+  .field input,.field select,.field textarea{width:100%;box-sizing:border-box}
+  .btn{min-height:40px;padding:8px 14px;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  .btn-group{gap:8px;margin-bottom:14px}
+  .btn-group .btn{flex:1 1 auto;justify-content:center}
+  .btn-mini{min-height:30px;flex:none}
+
+  /* 触控表单：16px 避免 iOS 聚焦自动放大 */
+  .field input,.field select,.field textarea{font-size:16px;padding:10px 12px;min-height:42px}
+  .field textarea{min-height:80px;font-size:14px}
+  .toggle{width:44px;height:24px}
+  .toggle-track{border-radius:12px}
+  .toggle-thumb{width:18px;height:18px;top:2px;left:2px}
+  .toggle input:checked~.toggle-thumb{left:22px}
+  .switch-track{width:44px;height:24px;border-radius:12px}
+  .switch-track::after{width:18px;height:18px}
+  .switch-label input:checked+.switch-track::after{left:22px}
+
+  /* 日志 */
+  .log-panel{height:calc(100vh - 250px);height:calc(100dvh - 250px);min-height:280px;font-size:11.5px;padding:10px}
+  .log-line{flex-wrap:wrap;gap:1px 6px}
+  .log-msg{flex:1 1 100%}
+
+  /* 设备管理 */
+  .dev-layout{flex-direction:column;gap:10px}
+  .dev-types{
+    flex:0 0 auto;width:100%;flex-direction:row;flex-wrap:nowrap;
+    overflow-x:auto;position:static;padding:6px;gap:6px;
+    scrollbar-width:none;-ms-overflow-style:none;
+  }
+  .dev-types::-webkit-scrollbar{display:none}
+  .dev-type{flex:0 0 auto;padding:8px 12px;min-height:38px;font-size:12px}
+  .dev-toolbar{gap:6px}
+  .dev-search{font-size:16px;padding:9px 12px;min-height:42px}
+  .device-item{flex-wrap:wrap;gap:8px}
+  .device-info{flex:1 1 100%}
+  .alias-in{width:100%;font-size:16px;padding:8px 10px;min-height:40px}
+  .rule-item{padding:12px;border-radius:12px}
+  .rule-head{margin-bottom:8px}
+  .rule-del{padding:6px 10px;touch-action:manipulation}
+  .domain-select{flex-wrap:nowrap;overflow-x:auto;gap:6px;padding-bottom:4px;scrollbar-width:none}
+  .domain-select::-webkit-scrollbar{display:none}
+  .domain-btn{flex:0 0 auto;padding:8px 11px;min-height:38px}
+  .extra-fields{display:flex;flex-direction:column;gap:12px;grid-column:1/-1}
+
+  /* 仪表盘 / 其它 */
+  .last-cmd{flex-direction:column;align-items:flex-start;gap:2px;padding:10px 12px}
+  .quick-step{padding:7px 0}
+  .test-row{gap:6px}
+  .test-row input{font-size:16px;padding:10px 12px;min-height:42px}
+  .test-row .btn{flex:0 0 auto;min-height:42px}
+  .test-result{font-size:11.5px;min-height:64px}
+  .qr-box{padding:14px}
+  #qr-img{width:min(62vw,190px)!important;height:auto!important;aspect-ratio:1/1}
+
+  /* 表单末尾的保存按钮：整行宽、方便拇指点 */
+  .page>.btn.btn-primary{width:100%;justify-content:center;min-height:46px;margin-top:4px}
+}
+@media(max-width:380px){
+  .app-logo-text{display:none}
+  .stat-val{font-size:20px}
+  .mobile-nav-item{font-size:9px}
+  .more-grid{gap:6px}
 }
 
 /* ── Theme Swatch Colors ── */
@@ -625,6 +803,23 @@ body{
 .toast.err{border-color:var(--red-border);color:var(--red)}
 
 .alert{white-space:pre-wrap;word-break:break-word;line-height:1.7}
+
+/* ═══════ 手机端覆盖（放在基础样式之后，确保生效） ═══════ */
+@media(max-width:768px){
+  .hint-line{padding:10px 12px;font-size:12px;line-height:1.75}
+  .help-list{font-size:12.5px;gap:10px}
+  /* 弹窗改底部抽屉 */
+  .modal-overlay{align-items:flex-end;padding:0}
+  .modal{
+    width:100%;max-width:none;
+    border-radius:20px 20px 0 0;
+    padding:14px 16px calc(16px + env(safe-area-inset-bottom));
+    max-height:88dvh;
+  }
+  .picker-list{max-height:calc(88dvh - 160px)}
+  .pick-item{min-height:48px;padding:10px 12px}
+  .toast{bottom:calc(78px + env(safe-area-inset-bottom));max-width:calc(100vw - 32px);padding:9px 18px}
+}
 
 </style>
 </head>
@@ -696,6 +891,7 @@ body{
       <div class="status-row"><span class="status-key">小米</span><span class="status-value"><div class="status-dot" id="dot-xiaomi"></div><span id="txt-xiaomi">&mdash;</span></span></div>
       <div class="status-row"><span class="status-key">HA</span><span class="status-value"><div class="status-dot" id="dot-ha"></div><span id="txt-ha">&mdash;</span></span></div>
       <div class="status-row"><span class="status-key">Commands</span><span class="status-value"><span id="txt-count">0</span></span></div>
+      <div class="status-note" id="xiaomi-note"></div>
     </div>
   </aside>
 
@@ -946,6 +1142,47 @@ body{
     <div class="modal-foot">列表来自 HA 当前实体；点一行即填入规则实体 ID，设备类型也会跟着切换。</div>
   </div>
 </div>
+
+<!-- ════ 手机端底部导航 ════ -->
+<nav class="mobile-nav" id="mobile-nav" aria-label="页面导航">
+  <button type="button" class="mobile-nav-item active" data-page="dashboard" onclick="showPage('dashboard')"><span class="mni">&#9670;</span>仪表盘</button>
+  <button type="button" class="mobile-nav-item" data-page="devices" onclick="showPage('devices')"><span class="mni">&#9638;</span>设备</button>
+  <button type="button" class="mobile-nav-item" data-page="rules" onclick="showPage('rules')"><span class="mni">&#9889;</span>规则</button>
+  <button type="button" class="mobile-nav-item" data-page="logs" onclick="showPage('logs')"><span class="mni">&#9776;</span>日志</button>
+  <button type="button" class="mobile-nav-item" data-page="more" onclick="openMore()"><span class="mni">&#8943;</span>更多</button>
+</nav>
+
+<!-- ════ 手机端「更多」面板 ════ -->
+<div class="more-overlay" id="more-overlay" onclick="if(event.target===this)closeMore()">
+  <div class="more-sheet" role="dialog" aria-modal="true" aria-label="更多">
+    <div class="more-handle"></div>
+    <div class="more-head"><span>更多</span><button type="button" class="rule-del" onclick="closeMore()" aria-label="关闭">✕</button></div>
+    <div class="more-grid">
+      <button type="button" class="more-item" onclick="gotoMore('xiaomi')"><span class="mi">&#9673;</span>小米账号</button>
+      <button type="button" class="more-item" onclick="gotoMore('ha')"><span class="mi">&#8962;</span>Home Assistant</button>
+      <button type="button" class="more-item" onclick="gotoMore('schedules')"><span class="mi">&#9687;</span>定时任务</button>
+      <button type="button" class="more-item" onclick="gotoMore('advanced')"><span class="mi">&#9881;</span>高级设置</button>
+    </div>
+    <div class="more-section-label">主题</div>
+    <div class="theme-grid more-theme">
+      <div class="theme-swatch swatch-obsidian active" onclick="setTheme('obsidian')" title="Obsidian - 暗紫"><span class="check">&#10003;</span></div>
+      <div class="theme-swatch swatch-aurora" onclick="setTheme('aurora')" title="Aurora - 暗蓝"><span class="check">&#10003;</span></div>
+      <div class="theme-swatch swatch-sunset" onclick="setTheme('sunset')" title="Sunset - 暖橙"><span class="check">&#10003;</span></div>
+      <div class="theme-swatch swatch-crystal" onclick="setTheme('crystal')" title="Crystal - 浅紫"><span class="check">&#10003;</span></div>
+      <div class="theme-swatch swatch-frost" onclick="setTheme('frost')" title="Frost - 浅蓝"><span class="check">&#10003;</span></div>
+    </div>
+    <div class="more-section-label">运行状态</div>
+    <div class="more-status">
+      <div class="ms-item"><span class="status-dot" id="m-dot-bridge"></span><span class="ms-key">Bridge</span><span class="ms-val" id="m-txt-bridge">—</span></div>
+      <div class="ms-item"><span class="status-dot" id="m-dot-xiaomi"></span><span class="ms-key">小米</span><span class="ms-val" id="m-txt-xiaomi">—</span></div>
+      <div class="ms-item"><span class="status-dot" id="m-dot-ha"></span><span class="ms-key">HA</span><span class="ms-val" id="m-txt-ha">—</span></div>
+      <div class="ms-item"><span class="status-dot" style="visibility:hidden"></span><span class="ms-key">Commands</span><span class="ms-val" id="m-txt-count">0</span></div>
+    </div>
+    <div class="more-note" id="m-xiaomi-note"></div>
+    <div class="more-foot">XiaoAI × HA Bridge <span id="m-ver"></span></div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -958,6 +1195,8 @@ let deviceCache = [], deviceTypeFilter = 'all';
 let pickerDevices = null, pickerTarget = null;
 let devicesLoadedOk = false;
 let toastTimer = null;
+let currentPage = 'dashboard';
+const MORE_PAGES = ['xiaomi','ha','schedules','advanced'];
 
 // ═══════════ Theme ═══════════
 const THEMES = ['obsidian','aurora','sunset','crystal','frost'];
@@ -968,6 +1207,12 @@ function setTheme(name) {
   document.querySelectorAll('.theme-swatch').forEach(s => {
     s.classList.toggle('active', s.classList.contains('swatch-'+name));
   });
+  // 手机浏览器地址栏跟随主题色（读 CSS 变量，避免背景过渡动画期间读到旧颜色）
+  const meta = document.getElementById('theme-color-meta');
+  if (meta) {
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--page-bg').trim();
+    if (bg) meta.setAttribute('content', bg);
+  }
 }
 
 function loadTheme() {
@@ -985,7 +1230,11 @@ async function init() {
 }
 
 async function fetchVersion() {
-  try{const r=await fetch('/api/version');const d=await r.json();document.getElementById('ver-badge').textContent='v'+d.version}catch(e){}
+  try{
+    const r=await fetch('/api/version');const d=await r.json();
+    document.getElementById('ver-badge').textContent='v'+d.version;
+    const mv=document.getElementById('m-ver');if(mv)mv.textContent='v'+d.version;
+  }catch(e){}
 }
 
 async function loadConfig() {
@@ -1043,45 +1292,136 @@ function safeCheck(id,v){const el=document.getElementById(id);if(el)el.checked=v
 function gv(id){return document.getElementById(id)?.value?.trim()||''}
 
 // ═══════════ Navigation ═══════════
+function setNavActive(name){
+  document.querySelectorAll('.sidebar-item').forEach(n=>n.classList.toggle('active',n.dataset.page===name));
+  const isMore=MORE_PAGES.indexOf(name)>-1;
+  document.querySelectorAll('.mobile-nav-item').forEach(n=>{
+    const p=n.dataset.page;
+    n.classList.toggle('active',p===name||(p==='more'&&isMore));
+  });
+}
 function showPage(name){
+  if(!document.getElementById('page-'+name))return;
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
-  document.querySelectorAll('.sidebar-item').forEach(n=>n.classList.remove('active'));
-  const pg=document.getElementById('page-'+name);if(pg)pg.classList.add('active');
-  const nav=document.querySelector('[data-page="'+name+'"]');if(nav)nav.classList.add('active');
+  const pg=document.getElementById('page-'+name);pg.classList.add('active');
+  currentPage=name;
+  setNavActive(name);
+  closeMore();
+  // 切页回到顶部，手机上不会停在上一页的滚动位置
+  window.scrollTo(0,0);
+  const mc=document.querySelector('.main-content');if(mc)mc.scrollTop=0;
   if(name==='logs')fetchLogs();if(name==='devices')loadDevices();if(name==='schedules')loadSchedules();
 }
 
+// ═══════════ 手机「更多」面板 ═══════════
+function lockScroll(on){document.body.classList.toggle('scroll-locked',on)}
+function openMore(){
+  const ov=document.getElementById('more-overlay');
+  if(!ov)return;
+  ov.classList.add('show');
+  document.querySelectorAll('.mobile-nav-item').forEach(n=>n.classList.toggle('active',n.dataset.page==='more'));
+  lockScroll(true);
+  if(lastStatus)applyMobileStatus(lastStatus);
+}
+function closeMore(){
+  const ov=document.getElementById('more-overlay');
+  if(!ov||!ov.classList.contains('show'))return;
+  ov.classList.remove('show');
+  lockScroll(false);
+  setNavActive(currentPage);
+}
+function gotoMore(name){showPage(name)}
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape')return;
+  const ov=document.getElementById('more-overlay');
+  if(ov&&ov.classList.contains('show')){closeMore();return}
+  const dp=document.getElementById('dev-picker');
+  if(dp&&dp.style.display==='flex')closeDevicePicker();
+});
+
 // ═══════════ Status ═══════════
+let lastStatus=null;
 function startPolling(){fetchStatus();statusTimer=setInterval(fetchStatus,2000);logTimer=setInterval(()=>{if(document.getElementById('page-logs').classList.contains('active'))fetchLogs()},2500)}
 async function fetchStatus(){try{const r=await fetch('/api/status');const s=await r.json();updateStatusUI(s)}catch{}}
-function updateStatusUI(s){
-  const r=s.running,h=s.connected;
-  setDot('dot-bridge',r?'ok':'');document.getElementById('txt-bridge').textContent=r?'运行中':'离线';
-  // 小米登录态和桥接器运行状态是两回事：控制走内存会话，搜索设备/重启才需要重新登录
-  const x=s.xiaomi_ok;
-  setDot('dot-xiaomi',x===true?'ok':(x===false?'err':''));
-  const xt=document.getElementById('txt-xiaomi');
-  if(xt){
-    xt.textContent=x===true?'正常':(x===false?'掉线':'—');
-    xt.title=(x===false&&s.xiaomi_detail)?('最近检测 '+ (s.xiaomi_checked_at||'') +'，'+s.xiaomi_detail):
-             (x===true?('最近检测 '+(s.xiaomi_checked_at||'')):'');
-  }
-  setDot('dot-ha',h?'ok':(r?'err':''));document.getElementById('txt-ha').textContent=h?'已连接':'—';
-  document.getElementById('txt-count').textContent=s.command_count||0;
-  document.getElementById('dc-count').textContent=s.command_count||0;
-  document.getElementById('dc-ha').textContent=h?'✓ OK':'✗ —';
-  const sc=document.getElementById('dc-status');
-  document.getElementById('dc-status-val').textContent=r?'ON':'OFF';
-  sc.style.borderColor=r?'var(--green-border)':'var(--border-default)';
-  sc.style.background=r?'var(--green-bg)':'';
-  document.getElementById('dc-uptime').textContent=s.uptime!=null?fmt(s.uptime):'—';
-  if(s.last_command){document.getElementById('last-cmd-text').textContent='「'+s.last_command+'」';document.getElementById('last-cmd-time').textContent=s.last_command_time||''}
-  const a=document.getElementById('dash-alert');
-  if(s.error){showAlert(a,'err','✗ '+s.error)}else{a.classList.remove('show')}
-  document.getElementById('btn-start').disabled=r;
-  document.getElementById('btn-stop').disabled=!r;
+function fmtAge(sec){
+  if(sec==null)return '';
+  if(sec<3600)return Math.max(1,Math.floor(sec/60))+' 分钟';
+  if(sec<86400)return Math.floor(sec/3600)+' 小时';
+  return Math.floor(sec/86400)+' 天';
 }
-function setDot(id,c){const d=document.getElementById(id);d.className='status-dot '+c}
+// 小米登录态：true/false 之外，还要区分“登录凭据多久没校验”，
+// 否则复用旧会话时 passToken 早已失效、面板却一直绿着。
+function xiaomiMeta(s){
+  const x=s.xiaomi_ok,age=s.xiaomi_age_seconds,stale=!!s.xiaomi_stale,at=s.xiaomi_checked_at||'';
+  const unverified=s.xiaomi_credentials_verified===false;
+  if(x===true){
+    return {
+      txt:(stale||unverified)?'待确认':'正常',
+      dot:(stale||unverified)?'warn':'ok',
+      note:unverified?('⚠ 登录凭据尚未校验（当前会话可用），点「搜索设备」立即校验'):
+           (stale?('⚠ 登录凭据已 '+fmtAge(age)+'未校验（会话仍可用），点「搜索设备」立即校验'):
+                  (at?('上次校验 '+at):'')),
+      title:(s.xiaomi_detail||'')+(at?((s.xiaomi_detail?' · ':'')+'最近检测 '+at):'')
+    };
+  }
+  if(x===false){
+    return {
+      txt:'掉线',dot:'err',
+      note:(at?('× 最近校验 '+at):'× 登录已失效')+(s.xiaomi_detail?(' · '+s.xiaomi_detail):''),
+      title:'最近检测 '+at+(s.xiaomi_detail?('，'+s.xiaomi_detail):'')
+    };
+  }
+  return {txt:'—',dot:'',note:'',title:''};
+}
+function setNote(id,t,cls){
+  const el=document.getElementById(id);if(!el)return;
+  el.textContent=t||'';
+  const base=id==='m-xiaomi-note'?'more-note':'status-note';
+  el.className=base+(cls&&cls!=='ok'?' '+cls:'');
+}
+function updateStatusUI(s){
+  lastStatus=s;
+  const r=s.running,h=s.connected,x=s.xiaomi_ok;
+  const bridgeTxt=r?'运行中':'离线';
+  const haTxt=h?'已连接':'—';
+  const count=s.command_count||0;
+  setDot('dot-bridge',r?'ok':'');setDot('m-dot-bridge',r?'ok':'');
+  setTxt('txt-bridge',bridgeTxt);setTxt('m-txt-bridge',bridgeTxt);
+  // 小米登录态和桥接器运行状态是两回事：控制走内存会话，搜索设备/重启才需要重新登录
+  const meta=xiaomiMeta(s);
+  setDot('dot-xiaomi',meta.dot);setDot('m-dot-xiaomi',meta.dot);
+  const xt=document.getElementById('txt-xiaomi');
+  if(xt){xt.textContent=meta.txt;xt.title=meta.title;}
+  setTxt('m-txt-xiaomi',meta.txt);
+  setNote('xiaomi-note',meta.note,meta.dot);
+  setNote('m-xiaomi-note',meta.note,meta.dot);
+  setDot('dot-ha',h?'ok':(r?'err':''));setDot('m-dot-ha',h?'ok':(r?'err':''));
+  setTxt('txt-ha',haTxt);setTxt('m-txt-ha',haTxt);
+  setTxt('txt-count',count);setTxt('dc-count',count);setTxt('m-txt-count',count);
+  setTxt('dc-ha',h?'✓ OK':'✗ —');
+  const sc=document.getElementById('dc-status');
+  if(sc){
+    sc.style.borderColor=r?'var(--green-border)':'var(--border-default)';
+    sc.style.background=r?'var(--green-bg)':'';
+  }
+  setTxt('dc-status-val',r?'ON':'OFF');
+  setTxt('dc-uptime',s.uptime!=null?fmt(s.uptime):'—');
+  if(s.last_command){setTxt('last-cmd-text','「'+s.last_command+'」');setTxt('last-cmd-time',s.last_command_time||'')}
+  const a=document.getElementById('dash-alert');
+  if(a){if(s.error){showAlert(a,'err','✗ '+s.error)}else{a.classList.remove('show')}}
+  const bs=document.getElementById('btn-start'),bt=document.getElementById('btn-stop');
+  if(bs)bs.disabled=r;if(bt)bt.disabled=!r;
+}
+function applyMobileStatus(s){
+  const r=s.running,h=s.connected,meta=xiaomiMeta(s);
+  setDot('m-dot-bridge',r?'ok':'');setTxt('m-txt-bridge',r?'运行中':'离线');
+  setDot('m-dot-xiaomi',meta.dot);setTxt('m-txt-xiaomi',meta.txt);
+  setNote('m-xiaomi-note',meta.note,meta.dot);
+  setDot('m-dot-ha',h?'ok':(r?'err':''));setTxt('m-txt-ha',h?'已连接':'—');
+  setTxt('m-txt-count',s.command_count||0);
+}
+function setDot(id,c){const d=document.getElementById(id);if(d)d.className='status-dot '+c}
+function setTxt(id,t){const el=document.getElementById(id);if(el)el.textContent=t}
 function fmt(s){if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m '+(s%60)+'s';return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m'}
 
 // ═══════════ Bridge Control ═══════════
@@ -1475,6 +1815,7 @@ async function testRule(){collectRulesFromUI();const t=document.getElementById('
 async function openDevicePicker(btn){
   pickerTarget=btn.closest('.rule-item');
   document.getElementById('dev-picker').style.display='flex';
+  lockScroll(true);
   document.getElementById('picker-search').value='';
   const list=document.getElementById('picker-list');
   list.innerHTML='<div class="empty-state">正在加载 HA 设备…</div>';
@@ -1487,9 +1828,10 @@ async function openDevicePicker(btn){
     }catch(e){pickerDevices=[]}
   }
   renderPickerItems();
-  setTimeout(()=>document.getElementById('picker-search').focus(),50);
+  // 手机端不自动聚焦，避免键盘弹出挡住底部抽屉
+  if(window.matchMedia('(min-width: 769px)').matches)setTimeout(()=>document.getElementById('picker-search').focus(),50);
 }
-function closeDevicePicker(){document.getElementById('dev-picker').style.display='none';pickerTarget=null}
+function closeDevicePicker(){document.getElementById('dev-picker').style.display='none';pickerTarget=null;lockScroll(false)}
 function renderPickerItems(){
   const q=(document.getElementById('picker-search').value||'').trim().toLowerCase();
   const list=document.getElementById('picker-list');
