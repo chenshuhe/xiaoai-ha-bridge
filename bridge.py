@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ──────────────── 常量 ────────────────
-VERSION = "3.12.7"
+VERSION = "3.12.8"
 CONFIG_PATH = Path("config/config.yaml")
 LOG_PATH = Path("logs/bridge.log")
 TOKEN_PATH = Path("config/.mi.token")
@@ -186,6 +186,7 @@ def _patch_miservice_login() -> None:
 
     async def _mi_request(self, sid, url, data, headers, relogin=True):
         headers["User-Agent"] = self.now_ua
+        status = None
         if (self.token and sid in self.token) or await self.login(sid):
             cookies = {
                 "userId": self.token["userId"],
@@ -202,8 +203,16 @@ def _patch_miservice_login() -> None:
                     resp = await r.json(content_type=None)
                     code = resp["code"]
                     if code == 0:
+                        # 控制链路正常：刷新“会话最近成功时间”，并在会话类失败后自动恢复状态
+                        try:
+                            _mark_session_ok()
+                        except Exception:
+                            pass
                         return resp
-                    if "auth" in resp.get("message", "").lower():
+                    _msg = str(resp.get("message", ""))
+                    # 70016 = 小米登录验证失败；401/403 + auth/登录 都按鉴权失败处理，
+                    # 其他业务错误不能误判成掉线。
+                    if code in (401, 403, 70016) or "auth" in _msg.lower() or "登录" in _msg:
                         status = 401
                 else:
                     resp = await r.text()
@@ -222,6 +231,18 @@ def _patch_miservice_login() -> None:
                 return await _mi_request(self, sid, url, data, headers, False)
         else:
             resp = "Login failed"
+        # 会话鉴权失败：面板别等用户点“搜索设备”才亮红灯。
+        # 只处理鉴权类错误，网络超时等临时故障不改登录态，避免误报。
+        _fail_text = str(resp).lower()
+        if status == 401 or "auth" in _fail_text or "login failed" in _fail_text:
+            try:
+                was_ok = bridge_state.get("xiaomi_ok") is not False
+                _set_xiaomi_health(False, "小米会话鉴权失败：token 已失效且自动重登失败", "会话请求", "session")
+                if was_ok:
+                    asyncio.get_running_loop().create_task(
+                        _notify_xiaomi_offline(load_config(), "小米会话鉴权失败（token 已失效）"))
+            except Exception:
+                pass
         raise Exception(f"Error {url}: {resp}")
 
     _MiAccount.login = _login
@@ -243,9 +264,15 @@ bridge_state = {
     "start_time": None,
     "pending_clarify": None,   # 正在等待用户回答的澄清问题
     # 小米账号登录态健康度（与 bridge_loop 是否在跑无关，专门给面板提示用）
-    "xiaomi_ok": None,          # True=最近一次登录成功 / False=失败 / None=还没检测
-    "xiaomi_checked_at": None,  # 最近一次检测时间 HH:MM:SS
-    "xiaomi_detail": None,      # 失败原因摘要（截断）
+    "xiaomi_ok": None,          # True=最近一次登录/校验成功 / False=失败 / None=还没检测
+    "xiaomi_checked_at": None,  # 最近一次检测时间 MM-DD HH:MM:SS
+    "xiaomi_checked_ts": None,  # 最近一次检测的 epoch，用于判断“多久没校验过”
+    "xiaomi_detail": None,      # 最近一次检测的说明/失败原因（截断）
+    "xiaomi_source": None,      # 最近一次检测来源：启动登录/启动复用会话/Token 重登/搜索设备/周期体检/会话请求
+    "xiaomi_fail_scope": None,  # 失败类型：login=登录凭据失效 / session=会话鉴权失效
+    "xiaomi_session_ok": None,  # 控制链路（micoapi 会话）最近一次请求是否成功
+    "xiaomi_session_at": None,  # 控制链路最近一次成功时间 MM-DD HH:MM
+    "xiaomi_credentials_verified": None,  # passToken/Cookie/密码是否被真正校验过（复用会话=False）
 }
 
 _bridge_task: asyncio.Task | None = None
@@ -259,6 +286,7 @@ _active_parser: "IntentParser | None" = None
 _live_na: "Any | None" = None
 _fallback_session: aiohttp.ClientSession | None = None
 _LOGIN_COOLDOWN = 600.0        # 登录失败后的熔断时长（秒）
+XIAOMI_STATUS_STALE_SECONDS = 86400  # 登录凭据超过 24h 未被校验 → 面板显示“待确认”
 _login_blocked_until = 0.0
 _login_block_reason = ""
 
@@ -1099,14 +1127,30 @@ async def _get_latest_ask_from_xiaoai(session: aiohttp.ClientSession, device_id:
             log.debug("HTTP轮询: %s → status=%s", url[:120], r.status)
             if r.status != 200:
                 log.debug("HTTP 轮询返回 %s (第%d次)", r.status, i + 1)
-                if r.status == 401:
+                if r.status in (401, 403):
                     return [], last_ts, True  # 需要重新登录
                 continue
-            data = await r.json()
-            d = data.get("data")
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                data = {}
+            # 小米有时 HTTP 200 但在 body 里返回登录失效，必须在轮询里识别，
+            # 否则 passToken 过期后要等用户点“搜索设备”才会暴露。
+            code = data.get("code") if isinstance(data, dict) else None
+            if code in (401, 403, 70016):
+                return [], last_ts, True
+            # 能拿到正常响应（即使没有新对话）就说明控制链路是通的
+            try:
+                _mark_session_ok()
+            except Exception:
+                pass
+            d = data.get("data") if isinstance(data, dict) else None
             if not d:
                 return [], last_ts, False
-            records = json.loads(d).get("records", [])
+            inner = json.loads(d) if isinstance(d, str) else d
+            if isinstance(inner, dict) and inner.get("code") in (401, 403, 70016):
+                return [], last_ts, True
+            records = inner.get("records", []) if isinstance(inner, dict) else []
             if records:
                 return records, last_ts, False
         except Exception as e:
@@ -1130,7 +1174,7 @@ async def bridge_loop():
     if not _has_xiaomi_credentials(cfg):
         bridge_state["error"] = "小米账号未登录，请打开配置页扫码登录"
         bridge_state["running"] = False
-        _set_xiaomi_health(False, "未检测到可用凭据")
+        _set_xiaomi_health(False, "未检测到可用凭据", "启动登录", "login")
         await _notify_xiaomi_offline(cfg, "配置中没有可用的小米账号登录凭据（passToken / cookie）")
         return
 
@@ -1266,7 +1310,8 @@ async def bridge_loop():
                                      "用米家 App 扫码登录（扫码成功后桥接会自动启动）。"
                                      "如果扫码也提示验证失败，先在浏览器登录 account.xiaomi.com 完成安全验证。")
             bridge_state["running"] = False
-            _set_xiaomi_health(False, "启动登录失败：passToken / Cookie / 密码三种方式均未成功")
+            _set_xiaomi_health(False, "启动登录失败：passToken / Cookie / 密码三种方式均未成功",
+                               "启动登录", "login")
             log.error("❌ 小米启动登录失败：passToken / Cookie / 密码均未成功；"
                       "请对照上面的「凭据来源概览」和 Exception on login 排查")
             await _notify_xiaomi_offline(cfg, "小米账号登录失败（passToken / Cookie / 密码三种方式均未成功）")
@@ -1274,7 +1319,11 @@ async def bridge_loop():
 
         # 保存 token
         _save_auth_and_token(account)
-        _set_xiaomi_health(True, "启动登录成功")
+        if reused_session:
+            _set_xiaomi_health(True, "复用已有会话（登录凭据未单独校验，点「搜索设备」可立即校验）",
+                               "启动复用会话", verified=False)
+        else:
+            _set_xiaomi_health(True, "启动登录成功", "启动登录", verified=True)
         log.info("✅ 小米登录态就绪（已保存 auth.json / .mi.token）%s",
                  "，本轮复用已有会话，未重新登录" if reused_session else "")
         if na is None:
@@ -1326,6 +1375,10 @@ async def bridge_loop():
         log.info("桥接器已启动 | 轮询间隔 %ss | HA %s", poll_interval, "✓" if ha_ok else "✗")
         bridge_state["error"] = None
 
+        # 每 30 分钟做一次轻量会话体检（device_list 只读、开销小）。
+        # passToken 过期不会影响仍在缓存里的 micoapi 会话，轮询可能一直成功；
+        # 体检会在 token 真正失效时触发鉴权错误，由 _mi_request 及时点亮面板。
+        last_probe_at = 0.0
         while bridge_state["running"]:
             try:
                 device_id = mi_cfg.get("device_id", "") or mi_cfg.get("device_did", "")
@@ -1334,6 +1387,18 @@ async def bridge_loop():
                 if not device_id:
                     await asyncio.sleep(poll_interval)
                     continue
+
+                if (na is not None and bridge_state.get("xiaomi_ok") is not False
+                        and time.monotonic() - last_probe_at >= 1800):
+                    last_probe_at = time.monotonic()
+                    try:
+                        await asyncio.wait_for(na.device_list(), timeout=25)
+                        log.debug("小米会话体检正常")
+                    except asyncio.TimeoutError:
+                        log.warning("小米会话体检超时（临时网络问题，不改动登录态）")
+                    except Exception as e:
+                        # 鉴权类失败已由 _mi_request 回写健康度并触发提醒
+                        log.warning("小米会话体检失败: %s", e)
 
                 hardware = mi_cfg.get("hardware", "")
                 cur_ts = int(time.time() * 1000)
@@ -1370,15 +1435,16 @@ async def bridge_loop():
                                     for domain in ['account.xiaomi.com', '.mina.mi.com']:
                                         _bridge_session.cookie_jar.update_cookies(sc, yarl.URL(f'https://{domain}/'))
                                 log.info("重新登录成功")
-                                _set_xiaomi_health(True, "Token 过期后自动重新登录成功")
+                                _set_xiaomi_health(True, "Token 过期后自动重新登录成功", "会话重登", verified=True)
                             else:
                                 log.warning("重新登录失败")
-                                _set_xiaomi_health(False, "Token 过期后自动重新登录失败")
+                                _set_xiaomi_health(False, "Token 过期后自动重新登录失败",
+                                                   "会话重登", "session")
                                 await _notify_xiaomi_offline(
                                     load_config(), "Token 过期后自动重新登录失败")
                         except Exception as e:
                             log.warning("重新登录异常: %s", e)
-                            _set_xiaomi_health(False, f"重新登录异常: {e}")
+                            _set_xiaomi_health(False, f"重新登录异常: {e}", "会话重登", "session")
                         await asyncio.sleep(poll_interval)
                         continue
 
@@ -1981,7 +2047,15 @@ async def get_status():
     uptime = None
     if bridge_state["start_time"]:
         uptime = int(time.time() - bridge_state["start_time"])
-    return {**bridge_state, "uptime": uptime}
+    checked = bridge_state.get("xiaomi_checked_ts")
+    age = None if not checked else max(0, int(time.time() - checked))
+    # 登录凭据超过 24 小时没被真正校验过，面板要提示“待确认”，
+    # 避免复用旧会话时一直绿着（passToken 可能早已失效）。
+    stale = bool(bridge_state.get("xiaomi_ok") is True and (
+        bridge_state.get("xiaomi_credentials_verified") is False
+        or (age is not None and age >= XIAOMI_STATUS_STALE_SECONDS)))
+    return {**bridge_state, "uptime": uptime,
+            "xiaomi_age_seconds": age, "xiaomi_stale": stale}
 
 
 @app.get("/api/version")
@@ -2196,10 +2270,32 @@ def _token_sources_summary() -> dict:
     return out
 
 
-def _set_xiaomi_health(ok: bool, detail: str = "") -> None:
-    bridge_state["xiaomi_ok"] = bool(ok)
-    bridge_state["xiaomi_checked_at"] = datetime.now().strftime("%H:%M:%S")
+def _set_xiaomi_health(ok: bool, detail: str = "", source: str | None = None,
+                       scope: str | None = None, verified: bool | None = None) -> None:
+    """记录小米登录态健康度。
+
+    ok=True 表示“登录凭据校验通过”；启动时复用现有会话只能说明会话还能用，
+    不能证明 passToken 仍然有效，因此启动复用应传 detail 标注、source=启动复用会话。
+    scope: login=登录凭据失效（需要扫码）；session=控制链路鉴权失效（可尝试重登）。
+    """
+    ok = bool(ok)
+    bridge_state["xiaomi_ok"] = ok
+    bridge_state["xiaomi_checked_at"] = datetime.now().strftime("%m-%d %H:%M:%S")
+    bridge_state["xiaomi_checked_ts"] = time.time()
     bridge_state["xiaomi_detail"] = (detail or "")[:300]
+    if source:
+        bridge_state["xiaomi_source"] = source
+    bridge_state["xiaomi_fail_scope"] = None if ok else (scope or bridge_state.get("xiaomi_fail_scope"))
+    if verified is not None:
+        bridge_state["xiaomi_credentials_verified"] = bool(verified)
+
+
+def _mark_session_ok() -> None:
+    """控制链路（micoapi 会话）请求成功。只恢复 session 类失败，不覆盖登录凭据失败。"""
+    bridge_state["xiaomi_session_ok"] = True
+    bridge_state["xiaomi_session_at"] = datetime.now().strftime("%m-%d %H:%M")
+    if bridge_state.get("xiaomi_ok") is False and bridge_state.get("xiaomi_fail_scope") == "session":
+        _set_xiaomi_health(True, "小米会话已恢复正常", "会话请求")
 
 
 def _login_failure_hint(attempts: list[dict], sources: dict) -> str:
@@ -2264,7 +2360,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
     # 三者都没有才拦下，否则一律继续尝试。
     has_saved = bool((mi.get("cookie_text") or "").strip()) or _has_xiaomi_credentials(cfg)
     if not (username and password) and not req.cookie_text and not has_saved:
-        _set_xiaomi_health(False, "尚未登录")
+        _set_xiaomi_health(False, "尚未登录", "测试连接", "login")
         return {"ok": False, "msg": "尚未登录，请先扫码登录",
                 "hint": "到「小米账号 → 生成二维码」，用米家 App 扫码登录后再点「搜索设备」。"}
 
@@ -2311,7 +2407,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
                             type(e).__name__, e)
                 continue
             record("live_session", True)
-            _set_xiaomi_health(True, "复用当前会话")
+            _set_xiaomi_health(True, "复用当前会话（未重新校验 passToken）", "测试连接", verified=False)
             log.info("✅ [搜索设备] 复用活动会话成功，发现 %d 台设备（%dms，未重新登录）",
                      len(devices_live or []), int((time.time() - started) * 1000))
             if not devices_live:
@@ -2348,7 +2444,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
                     na0 = MiNAService(acct0)
                     devices0 = await na0.device_list()
                     record("passToken", True)
-                    _set_xiaomi_health(True, "passToken 登录成功")
+                    _set_xiaomi_health(True, "passToken 登录成功", "测试连接", verified=True)
                     log.info("✅ [搜索设备] 方式0 passToken 登录成功，发现 %d 台设备（%dms）",
                              len(devices0 or []), int((time.time() - started) * 1000))
                     if not devices0:
@@ -2422,7 +2518,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
                         if not mi.get("cookie_text"):
                             save_config({**cfg, "xiaomi": {**mi, "cookie_text": cookie_text}})
                         record("cookie", True)
-                        _set_xiaomi_health(True, "Cookie 登录成功")
+                        _set_xiaomi_health(True, "Cookie 登录成功", "测试连接", verified=True)
                         log.info("✅ [搜索设备] 方式1 Cookie 登录成功，发现 %d 台设备（%dms）",
                                  len(devices or []), int((time.time() - started) * 1000))
                         if not devices:
@@ -2443,7 +2539,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
         hint = _login_failure_hint(diag["attempts"], sources)
         summary = " | ".join(f"{a['method']}: {a.get('error', '失败')}" for a in diag["attempts"])
         log.error("❌ [搜索设备] 所有保存凭据均不可用：%s", summary)
-        _set_xiaomi_health(False, summary)
+        _set_xiaomi_health(False, summary, "测试连接", "login")
         return {"ok": False, "msg": "已保存的凭据不可用，请重新扫码登录",
                 "hint": hint, "diag": diag}
 
@@ -2456,7 +2552,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
             msg = "已保存的 passToken / Cookie 均不可用，请重新扫码登录"
             record("password", False, "跳过密码登录（本地已有扫码凭据，密码登录已不可用）")
             log.warning("⏭️ [搜索设备] 方式2 跳过密码登录：本地已有扫码凭据，密码登录会触发风控")
-            _set_xiaomi_health(False, msg)
+            _set_xiaomi_health(False, msg, "测试连接", "login")
             return {"ok": False, "msg": msg,
                     "hint": "请打开配置页 → 小米账号 → 生成二维码，用米家 App 扫码登录。",
                     "diag": diag}
@@ -2486,7 +2582,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
                     msg += f"\n{err_hint}"
                 record("password", False, msg, {"xiaomi_code": code, "xiaomi_desc": desc})
                 log.warning("❌ [搜索设备] 方式2 密码登录失败：%s", msg)
-                _set_xiaomi_health(False, msg)
+                _set_xiaomi_health(False, msg, "测试连接", "login")
                 return {"ok": False, "msg": msg,
                         "hint": err_hint or "账号密码登录失败；推荐使用扫码登录。",
                         "diag": diag}
@@ -2494,13 +2590,13 @@ async def test_xiaomi(req: TestXiaomiRequest):
         if resp.get('securityStatus', 0) & 16:
             msg = "该账号登录被要求短信验证，已不再支持。请改用「扫码登录」。"
             record("password", False, msg, {"xiaomi_code": resp.get("code")})
-            _set_xiaomi_health(False, msg)
+            _set_xiaomi_health(False, msg, "测试连接", "login")
             return {"ok": False, "msg": msg, "hint": msg, "diag": diag}
 
         if not resp.get('ssecurity') or not resp.get('location'):
             msg = f"登录响应缺少必要字段: {list(resp.keys())}"
             record("password", False, msg)
-            _set_xiaomi_health(False, msg)
+            _set_xiaomi_health(False, msg, "测试连接", "login")
             return {"ok": False, "msg": msg,
                     "hint": "小米返回的响应不完整，可能是风控或接口变更；请把实时日志发出来。",
                     "diag": diag}
@@ -2516,7 +2612,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
         na = MiNAService(account)
         devices = await na.device_list()
         record("password", True)
-        _set_xiaomi_health(True, "密码登录成功")
+        _set_xiaomi_health(True, "密码登录成功", "测试连接", verified=True)
         log.info("✅ [搜索设备] 方式2 密码登录成功，发现 %d 台设备（%dms）",
                  len(devices or []), int((time.time() - started) * 1000))
         if not devices:
@@ -2527,7 +2623,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
     except Exception as e:
         record("password", False, f"{type(e).__name__}: {e}")
         log.exception("❌ [搜索设备] 方式2 密码登录异常: %s", e)
-        _set_xiaomi_health(False, f"{type(e).__name__}: {e}")
+        _set_xiaomi_health(False, f"{type(e).__name__}: {e}", "测试连接", "login")
         return {"ok": False, "msg": f"请求失败: {e}",
                 "hint": _login_failure_hint(diag["attempts"], sources), "diag": diag}
     finally:
