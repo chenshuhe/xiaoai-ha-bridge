@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ──────────────── 常量 ────────────────
-VERSION = "3.12.8"
+VERSION = "3.12.9"
 CONFIG_PATH = Path("config/config.yaml")
 LOG_PATH = Path("logs/bridge.log")
 TOKEN_PATH = Path("config/.mi.token")
@@ -45,6 +45,7 @@ GET_ASK_BY_MINA = ["M01"]
 # QR 扫码登录状态。同一张票据只允许一个长轮询，避免小米回 403 HTML。
 _qr_state: dict = {}
 _qr_poll_lock = asyncio.Lock()
+_qr_generation = 0  # 每次生成二维码自增，旧轮询据此丢弃过期结果
 
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -3872,19 +3873,29 @@ async def _handle_ai_fallback(query: str, cfg: dict, diag: dict, na,
 
 # ──────────────── QR 扫码登录（绕过短信验证） ────────────────
 
+def _known_device_id() -> str:
+    """沿用已保存的 deviceId；换新设备会让旧 passToken 被小米作废。"""
+    for path in (AUTH_PATH, TOKEN_PATH):
+        did = str(_read_json_dict(path).get("deviceId") or "")
+        if did:
+            return did
+    try:
+        from http.cookies import SimpleCookie
+        sc = SimpleCookie()
+        sc.load(load_config().get("xiaomi", {}).get("cookie_text") or "")
+        return sc["deviceId"].value if "deviceId" in sc else ""
+    except Exception:
+        return ""
+
+
 @app.post("/api/qr/login")
 async def qr_login_start():
     """发起 QR 扫码登录，返回二维码链接"""
+    global _qr_generation
     import string, random
     try:
-        device_id = ""
-        try:
-            if AUTH_PATH.exists():
-                device_id = str(json.loads(AUTH_PATH.read_text(encoding="utf-8")).get("deviceId") or "")
-        except Exception:
-            device_id = ""
-        if not device_id:
-            device_id = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).upper()
+        device_id = _known_device_id() or ''.join(
+            random.choices(string.ascii_letters + string.digits, k=16)).upper()
         headers = {
             "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
             "Content-Type": "application/x-www-form-urlencoded",
@@ -3943,28 +3954,43 @@ async def qr_login_start():
             return {"ok": False, "msg": "获取二维码失败: " + str(list(login_data.keys()))}
 
         png = b""
-        try:
-            async with s.get(qr_url, headers=headers, ssl=False) as img:
-                ctype = img.headers.get("content-type") or ""
-                if img.status == 200 and "image" in ctype:
-                    png = await img.read()
-        except Exception as e:
-            log.warning("QR 图片下载失败: %s", e)
+        img_err = ""
+        for attempt in (1, 2):
+            try:
+                async with s.get(qr_url, headers=headers, ssl=False,
+                                 timeout=aiohttp.ClientTimeout(total=10)) as img:
+                    ctype = img.headers.get("content-type") or ""
+                    if img.status == 200 and "image" in ctype:
+                        png = await img.read()
+                        if png:
+                            break
+                    img_err = f"HTTP {img.status} {ctype}".strip()
+            except Exception as e:
+                img_err = str(e)
+                log.warning("QR 图片下载失败(第%s次): %s", attempt, e)
         try:
             cookies = {c.key: c.value for c in s.cookie_jar}
         except Exception:
             cookies = {}
         await s.close()
 
+        if not png:
+            # 不回退到浏览器直连小米：手机上通常表现为裂图
+            return {"ok": False, "msg": f"二维码图片下载失败（{img_err}），请重试"}
+
+        _qr_generation += 1
         _qr_state.clear()
-        _qr_state["lp_url"] = lp_url
-        _qr_state["device_id"] = device_id
-        _qr_state["cookies"] = cookies
-        _qr_state["png"] = png
-        _qr_state["ready"] = True
-        log.info("QR 登录二维码已生成 png=%s", len(png))
-        public = "/api/qr/image" if png else qr_url
-        return {"ok": True, "qr_url": public, "msg": "请用米家 App 扫描二维码"}
+        _qr_state.update({
+            "lp_url": lp_url,
+            "device_id": device_id,
+            "cookies": cookies,
+            "png": png,
+            "ready": True,
+            "gen": _qr_generation,
+            "hard_fail": 0,
+        })
+        log.info("QR 登录二维码已生成 png=%s gen=%s", len(png), _qr_generation)
+        return {"ok": True, "qr_url": "/api/qr/image", "msg": "请用米家 App 扫描二维码"}
     except Exception as e:
         log.exception("QR 登录异常: %s", e)
         return {"ok": False, "msg": f"QR 登录失败: {e}"}
@@ -3974,7 +4000,9 @@ async def qr_login_start():
 async def qr_login_image():
     png = _qr_state.get("png") or b""
     if not png:
-        return {"ok": False, "msg": "二维码还没生成"}
+        from starlette.responses import Response
+        return Response(status_code=404, content=b"", media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
     from starlette.responses import Response
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
@@ -3987,16 +4015,24 @@ async def qr_login_poll():
     if _qr_poll_lock.locked():
         return {"ok": True, "done": False, "msg": "等待扫码中..."}
     async with _qr_poll_lock:
+        if not _qr_state.get("ready"):
+            return {"ok": True, "done": False, "msg": "等待扫码中..."}
         return await _qr_login_poll_once()
 
 
 async def _qr_login_poll_once():
-    lp_url = _qr_state.get("lp_url", "")
+    global _login_blocked_until, _login_block_reason
+    # 轮询可能持续 25s，期间用户可能重新生成二维码。先快照本次票据与代次，
+    # 成功写盘前再核对，避免旧码的 passToken 配上新 deviceId。
+    snap = dict(_qr_state)
+    gen = snap.get("gen")
+    lp_url = snap.get("lp_url", "")
+    device_id = snap.get("device_id", "")
     headers = {
         "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
         "Connection": "keep-alive",
     }
-    s = aiohttp.ClientSession(cookies=_qr_state.get("cookies") or None)
+    s = aiohttp.ClientSession(cookies=snap.get("cookies") or None)
     try:
         timeout = aiohttp.ClientTimeout(total=25)
         async with s.get(lp_url, headers=headers, ssl=False, timeout=timeout) as r:
@@ -4004,17 +4040,26 @@ async def _qr_login_poll_once():
             status = r.status
         if status >= 400 or raw.lstrip()[:1] == b"<":
             log.warning("QR poll http %s non-json (%s bytes)", status, len(raw))
-            await s.close()
+            # 偶发 4xx 属正常；连续多次说明二维码大概率已过期或票据被拒。
+            if _qr_state.get("gen") == gen:
+                _qr_state["hard_fail"] = int(_qr_state.get("hard_fail") or 0) + 1
+                if _qr_state["hard_fail"] >= 4:
+                    return {"ok": False, "done": False, "expired": True,
+                            "msg": "二维码可能已过期，请重新生成"}
             return {"ok": True, "done": False, "msg": "等待扫码中..."}
         text = raw.decode("utf-8", errors="replace")
         try:
             lp_data = json.loads(text) if text.startswith("{") else json.loads(text[11:])
         except Exception:
             log.warning("QR poll unparsed (%s bytes)", len(raw))
-            await s.close()
             return {"ok": True, "done": False, "msg": "等待扫码中..."}
+        if _qr_state.get("gen") == gen:
+            _qr_state["hard_fail"] = 0
         # 检查是否扫码成功
         if lp_data.get("psecurity") and lp_data.get("userId"):
+            if _qr_state.get("gen") != gen:
+                log.info("二维码已刷新，丢弃上一张码的扫码结果")
+                return {"ok": True, "done": False, "msg": "等待扫码中..."}
             # Step 3: 获取 serviceToken
             callback_url = lp_data.get("location", "")
             if callback_url:
@@ -4031,7 +4076,7 @@ async def _qr_login_poll_once():
             auth_data = {
                 "passToken": lp_data["passToken"],
                 "userId": str(lp_data["userId"]),
-                "deviceId": _qr_state.get("device_id", ""),
+                "deviceId": device_id,
                 "ssecurity": lp_data.get("ssecurity", lp_data.get("psecurity", "")),
                 "serviceToken": service_token,
             }
@@ -4045,10 +4090,12 @@ async def _qr_login_poll_once():
                 json.dump(token_data, f, ensure_ascii=False)
             # 保存 cookie_text 到配置
             cfg = load_config()
-            mi_cfg = cfg.get("xiaomi", {})
             cookie_text = f"userId={auth_data['userId']}; passToken={auth_data['passToken']}; serviceToken={service_token}; deviceId={auth_data['deviceId']}"
             cfg.setdefault("xiaomi", {})["cookie_text"] = cookie_text
             save_config(cfg)
+            # 扫码成功说明账号侧正常，清掉此前的登录熔断
+            _login_blocked_until = 0.0
+            _login_block_reason = ""
             _qr_state.clear()
             log.info("QR 扫码登录成功! userId=%s", auth_data["userId"])
             # 登录失效时桥接会停掉；扫码成功后自动把它拉起来，省一步手动点「启动」
@@ -4056,20 +4103,17 @@ async def _qr_login_poll_once():
                 await start_bridge()
             except Exception as e:
                 log.warning("扫码成功，但自动启动桥接失败: %s", e)
-            await s.close()
             return {"ok": True, "done": True, "msg": f"扫码登录成功! userId={auth_data['userId']}"}
-        else:
-            await s.close()
-            return {"ok": True, "done": False, "msg": "等待扫码中..."}
+        return {"ok": True, "done": False, "msg": "等待扫码中..."}
     except asyncio.TimeoutError:
-        await s.close()
         return {"ok": True, "done": False, "msg": "等待扫码中..."}
     except Exception as e:
-        await s.close()
         if "401" in str(e) or "timeout" in str(e).lower():
             return {"ok": True, "done": False, "msg": "等待扫码中..."}
         log.warning("QR 轮询异常: %s", e)
         return {"ok": False, "done": False, "msg": f"轮询错误: {e}"}
+    finally:
+        await s.close()
 
 
 class TestHARequest(BaseModel):

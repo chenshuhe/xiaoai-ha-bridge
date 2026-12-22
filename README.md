@@ -108,6 +108,9 @@ git pull && docker compose up -d --build
 
 不需要填写账号密码；token 失效时重新扫一次即可。
 
+v3.12.9 起二维码由桥接器同源输出：等待扫码时重复点「生成二维码」不会再把新旧票据串在一起；
+图片下载失败会直接提示重试，不再回退到手机直连小米。
+
 ### 2. Home Assistant → 测试连接
 
 填写 HA 地址和 Long-Lived Access Token，点击测试。
