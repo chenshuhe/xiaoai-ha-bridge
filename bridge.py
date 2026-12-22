@@ -42,8 +42,9 @@ LATEST_ASK_API = "https://userprofile.mina.mi.com/device_profile/v2/conversation
 COOKIE_TEMPLATE = "deviceId={device_id}; serviceToken={service_token}; userId={user_id}"
 GET_ASK_BY_MINA = ["M01"]
 
-# QR 扫码登录状态
+# QR 扫码登录状态。同一张票据只允许一个长轮询，避免小米回 403 HTML。
 _qr_state: dict = {}
+_qr_poll_lock = asyncio.Lock()
 
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -3876,7 +3877,14 @@ async def qr_login_start():
     """发起 QR 扫码登录，返回二维码链接"""
     import string, random
     try:
-        device_id = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).upper()
+        device_id = ""
+        try:
+            if AUTH_PATH.exists():
+                device_id = str(json.loads(AUTH_PATH.read_text(encoding="utf-8")).get("deviceId") or "")
+        except Exception:
+            device_id = ""
+        if not device_id:
+            device_id = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).upper()
         headers = {
             "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
             "Content-Type": "application/x-www-form-urlencoded",
@@ -3928,44 +3936,83 @@ async def qr_login_start():
             await s.close()
             return {"ok": False, "msg": f"二维码接口返回异常: {text[:200]}"}
 
-        await s.close()
         qr_url = login_data.get("qr", login_data.get("loginUrl", ""))
         lp_url = login_data.get("lp", "")
         if not qr_url or not lp_url:
+            await s.close()
             return {"ok": False, "msg": "获取二维码失败: " + str(list(login_data.keys()))}
 
+        png = b""
+        try:
+            async with s.get(qr_url, headers=headers, ssl=False) as img:
+                ctype = img.headers.get("content-type") or ""
+                if img.status == 200 and "image" in ctype:
+                    png = await img.read()
+        except Exception as e:
+            log.warning("QR 图片下载失败: %s", e)
+        try:
+            cookies = {c.key: c.value for c in s.cookie_jar}
+        except Exception:
+            cookies = {}
+        await s.close()
+
+        _qr_state.clear()
         _qr_state["lp_url"] = lp_url
         _qr_state["device_id"] = device_id
+        _qr_state["cookies"] = cookies
+        _qr_state["png"] = png
         _qr_state["ready"] = True
-        log.info("QR 登录二维码已生成")
-        return {"ok": True, "qr_url": qr_url, "msg": "请用米家 App 扫描二维码"}
+        log.info("QR 登录二维码已生成 png=%s", len(png))
+        public = "/api/qr/image" if png else qr_url
+        return {"ok": True, "qr_url": public, "msg": "请用米家 App 扫描二维码"}
     except Exception as e:
         log.exception("QR 登录异常: %s", e)
         return {"ok": False, "msg": f"QR 登录失败: {e}"}
 
 
+@app.get("/api/qr/image")
+async def qr_login_image():
+    png = _qr_state.get("png") or b""
+    if not png:
+        return {"ok": False, "msg": "二维码还没生成"}
+    from starlette.responses import Response
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/qr/poll")
 async def qr_login_poll():
-    """轮询扫码结果"""
+    """轮询扫码结果。并发请求不另开长轮询。"""
     if not _qr_state.get("ready"):
         return {"ok": False, "done": False, "msg": "请先点击扫码登录"}
+    if _qr_poll_lock.locked():
+        return {"ok": True, "done": False, "msg": "等待扫码中..."}
+    async with _qr_poll_lock:
+        return await _qr_login_poll_once()
 
+
+async def _qr_login_poll_once():
     lp_url = _qr_state.get("lp_url", "")
     headers = {
         "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
         "Connection": "keep-alive",
     }
-    s = aiohttp.ClientSession()
+    s = aiohttp.ClientSession(cookies=_qr_state.get("cookies") or None)
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=25)
         async with s.get(lp_url, headers=headers, ssl=False, timeout=timeout) as r:
             raw = await r.read()
+            status = r.status
+        if status >= 400 or raw.lstrip()[:1] == b"<":
+            log.warning("QR poll http %s non-json (%s bytes)", status, len(raw))
+            await s.close()
+            return {"ok": True, "done": False, "msg": "等待扫码中..."}
         text = raw.decode("utf-8", errors="replace")
         try:
             lp_data = json.loads(text) if text.startswith("{") else json.loads(text[11:])
         except Exception:
+            log.warning("QR poll unparsed (%s bytes)", len(raw))
             await s.close()
-            return {"ok": False, "done": False, "msg": f"轮询异常: {text[:100]}"}
+            return {"ok": True, "done": False, "msg": "等待扫码中..."}
         # 检查是否扫码成功
         if lp_data.get("psecurity") and lp_data.get("userId"):
             # Step 3: 获取 serviceToken
