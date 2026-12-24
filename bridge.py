@@ -36,6 +36,8 @@ CONFIG_PATH = Path("config/config.yaml")
 LOG_PATH = Path("logs/bridge.log")
 TOKEN_PATH = Path("config/.mi.token")
 AUTH_PATH = Path("config/auth.json")
+# golden 登录票：只在人工登录（扫码/密码）时写入，日常静默重登永远出示它（参考 xiaomusic）
+GOLDEN_PATH = Path("config/auth.golden.json")
 WEB_PORT = 47521
 
 LATEST_ASK_API = "https://userprofile.mina.mi.com/device_profile/v2/conversation?source=dialogu&hardware={hardware}&timestamp={timestamp}&limit=2"
@@ -91,6 +93,8 @@ logging.getLogger("miservice.miaccount").setLevel(logging.INFO)
 #      auth.json 变旧，下次启动/桥接重登就会失败。
 # 进程启动时打两个补丁：401 重登保留 passToken/userId/deviceId；任何登录
 # 成功都同步写回 auth.json + .mi.token。
+# 2026-12 追加：登录凭据分两层——golden（人工认证时写死，日常只读）负责续命，
+# auth.json/.mi.token（每次重登回写的轮换副本）负责携带会话。轮换丢票只脏副本、不断链。
 def _patch_miservice_login() -> None:
     try:
         from miservice.miaccount import MiAccount as _MiAccount
@@ -114,6 +118,19 @@ def _patch_miservice_login() -> None:
 
         if not self.token:
             self.token = {"deviceId": _get_random(16).upper()}
+        # ── 重登出示 golden 票（xiaomusic 同款）──
+        # auth.json/.mi.token 是轮换副本：只要有一次 serviceLogin 响应没回传新
+        # passToken（12/21、12/22 两条链都栽在这），磁盘副本就永久变旧、整链断掉。
+        # golden 稳定不变，同样的事故只会弄脏副本，下次重登照样能从 golden 续上。
+        golden = _read_json_dict(GOLDEN_PATH)
+        if golden.get("passToken") and self.token.get("passToken") != golden["passToken"]:
+            log.info("重登出示 golden 票（%s…，当前副本 %s…）",
+                     _tok_hash(golden["passToken"]), _tok_hash(self.token.get("passToken")))
+            self.token["passToken"] = golden["passToken"]
+            for _k in ("userId", "deviceId"):
+                if golden.get(_k):
+                    self.token[_k] = golden[_k]
+        fresh_human_login = False
         try:
             resp = await self._serviceLogin(f"serviceLogin?sid={sid}&_json=true")
             if resp["code"] != 0:
@@ -137,6 +154,8 @@ def _patch_miservice_login() -> None:
                 resp = await self._serviceLogin("serviceLoginAuth2", data)
                 if resp["code"] != 0:
                     raise Exception(resp)
+                # 密码认证成功 = 人工凭据，和扫码同级，成功后刷新 golden
+                fresh_human_login = True
 
             # 小米有时把轮换后的 passToken 只塞进 Set-Cookie、不放回 body。
             # 抓一次 Cookie 兜底；抓不到就沿用旧值，别让整次播报因为 KeyError 崩掉。
@@ -148,6 +167,10 @@ def _patch_miservice_login() -> None:
                 if jar_token:
                     pass_token = jar_token
                     log.warning("登录响应未返回 passToken，已从 Cookie 补抓（%s…）", _tok_hash(jar_token))
+                elif pass_token:
+                    log.warning("登录响应与 Cookie 均无新 passToken，沿用本次出示的票（%s…）；"
+                                "若服务端已轮换，轮换副本会变旧，下次重登自动回到 golden 票",
+                                _tok_hash(pass_token))
             if not resp.get("userId"):
                 raise KeyError("userId")
             if not pass_token:
@@ -170,6 +193,10 @@ def _patch_miservice_login() -> None:
                     log.warning("登录成功后同步 auth.json 失败: %s", e)
             _login_blocked_until = 0.0
             _login_block_reason = ""
+            # 人工认证（密码路径）成功 → golden 立刻换新；老安装首次静默登录成功也引导一份，
+            # 之后的日常重登永不覆盖 golden（只有扫码/密码人工认证才更新）。
+            if fresh_human_login or not GOLDEN_PATH.exists():
+                _write_golden(self.token, "密码登录成功" if fresh_human_login else "首次引导")
             return True
         except KeyError as e:
             # 响应里没有 userId/passToken：多半是被要求短信/验证码，密码登录走不通
@@ -836,6 +863,31 @@ def _save_auth_and_token(account) -> None:
             _live_na.account.token = live
     except Exception:
         pass
+
+
+def _write_golden(token: dict, reason: str) -> None:
+    """刷新 golden 登录票（config/auth.golden.json）。
+
+    只有人工认证（扫码成功 / 密码登录成功）和老安装首次引导才调用，
+    日常静默重登永不覆盖。参考 xiaomusic 的免疫架构：它的 auth.json 自
+    7 月扫码后只读不写，每天 08:22 的 401 都靠这份静态票恢复，日志里
+    157 连成 0 败；而 bridge 之前只有轮换副本一个源，12 月起一次轮换丢票
+    就整链 70016。分两层后：出示的票稳定，轮换丢票只会弄脏副本、断不了链。
+    """
+    try:
+        if not token.get("passToken"):
+            return
+        GOLDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "passToken": token.get("passToken", ""),
+            "userId": token.get("userId", ""),
+            "deviceId": token.get("deviceId", ""),
+        }
+        with open(GOLDEN_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        log.info("golden 登录票已更新（%s）：%s…", reason, _tok_hash(data["passToken"]))
+    except Exception as e:
+        log.warning("写 golden 登录票失败: %s", e)
 
 
 def _load_login_token() -> dict:
@@ -4083,6 +4135,8 @@ async def _qr_login_poll_once():
             AUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(AUTH_PATH, "w", encoding="utf-8") as f:
                 json.dump(auth_data, f, ensure_ascii=False)
+            # 扫码 = 人工认证，golden 快照只在这样的时刻更新（参考 xiaomusic）
+            _write_golden(auth_data, "扫码登录")
             # 保存 .mi.token
             token_data = {**auth_data, "micoapi": [auth_data["ssecurity"], service_token]}
             TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
