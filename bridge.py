@@ -3944,17 +3944,28 @@ def _known_device_id() -> str:
 async def qr_login_start():
     """发起 QR 扫码登录，返回二维码链接"""
     global _qr_generation
-    import string, random
+    # 2026-12-28 按 hanxi/xiaomusic 上游 qrcode_login.py(MiJiaAPI.qr_login) 逐步复刻：
+    # Android 护照 UA、16 位 [0-9a-zA-Z_-] deviceId、pass_o 假值、Cookie 头式 serviceLogin、
+    # 长轮询用全新会话——票的"出身指纹"与 xiaomusic 的 157 天免死锚点同类，服务端分类看这里。
     try:
-        device_id = _known_device_id() or ''.join(
-            random.choices(string.ascii_letters + string.digits, k=16)).upper()
+        import string, random
+        hexrand = lambda n: ''.join(random.choices("0123456789ABCDEF", k=n))
+        device_id = ''.join(random.choices(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-", k=16))
+        pass_o = ''.join(random.choices("0123456789abcdef", k=16))
+        _h40a, _h40b, _h32a, _h32b = hexrand(40), hexrand(40), hexrand(32), hexrand(32)
+        ua = (f"Android-15-11.0.701-Xiaomi-23046RP50C-OS2.0.212.0.VMYCNXM-"
+              f"{_h40a}-CN-{_h32a}-{_h32b}-SmartHome-MI_APP_STORE-{_h40a}|{_h40b}-{pass_o}-64")
         headers = {
-            "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
+            "User-Agent": ua,
+            "Connection": "keep-alive",
+            "Accept-Encoding": "gzip",
             "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": (f"deviceId={device_id};pass_o={pass_o};passToken=;userId=;cUserId=;uLocale=zh_CN;"),
         }
         s = aiohttp.ClientSession()
         # Step 1: serviceLogin?sid=mijia
-        url = f"https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=mijia&deviceId={device_id}&_locale=zh_CN"
+        url = "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=mijia&_locale=zh_CN"
         log.info("QR Step1: %s", url[:80])
         try:
             async with s.get(url, headers=headers, ssl=False) as r:
@@ -3974,7 +3985,8 @@ async def qr_login_start():
         log.info("QR Step1 resp: code=%s", service_data.get("code"))
         if service_data.get("code") == 0:
             await s.close()
-            return {"ok": False, "msg": "服务异常，请稍后重试"}
+            # 上游语义：code==0 = 现存票仍有效，跟随 location 即完成刷新，无需扫码
+            return {"ok": False, "msg": "当前登录票仍然有效，无需重新扫码"}
 
         location = service_data.get("location", "")
         if not location:
@@ -3982,11 +3994,18 @@ async def qr_login_start():
             return {"ok": False, "msg": "无法获取登录入口"}
 
         # Step 2: 获取二维码
-        from urllib.parse import urlencode
+        from urllib.parse import urlencode, urlparse, parse_qs
+        location_data = {k: v[0] for k, v in parse_qs(urlparse(location).query).items()}
+        location_data.update({
+            "theme": "", "bizDeviceType": "", "_hasLogo": "false",
+            "_qrsize": "240", "_dc": str(int(time.time() * 1000)),
+        })
         login_url = "https://account.xiaomi.com/longPolling/loginUrl"
-        full_url = login_url + "?" + location.split("?")[1] if "?" in location else login_url + "?" + location
+        full_url = login_url + "?" + urlencode(location_data)
         try:
-            async with s.get(full_url, headers=headers, ssl=False) as r:
+            # 上游用无 cookie 的裸请求取二维码信息
+            bare_headers = {k: v for k, v in headers.items() if k != "Cookie"}
+            async with s.get(full_url, headers=bare_headers, ssl=False) as r:
                 raw = await r.read()
         except Exception as e:
             await s.close()
@@ -4009,7 +4028,7 @@ async def qr_login_start():
         img_err = ""
         for attempt in (1, 2):
             try:
-                async with s.get(qr_url, headers=headers, ssl=False,
+                async with s.get(qr_url, headers=bare_headers, ssl=False,
                                  timeout=aiohttp.ClientTimeout(total=10)) as img:
                     ctype = img.headers.get("content-type") or ""
                     if img.status == 200 and "image" in ctype:
@@ -4020,10 +4039,6 @@ async def qr_login_start():
             except Exception as e:
                 img_err = str(e)
                 log.warning("QR 图片下载失败(第%s次): %s", attempt, e)
-        try:
-            cookies = {c.key: c.value for c in s.cookie_jar}
-        except Exception:
-            cookies = {}
         await s.close()
 
         if not png:
@@ -4035,7 +4050,8 @@ async def qr_login_start():
         _qr_state.update({
             "lp_url": lp_url,
             "device_id": device_id,
-            "cookies": cookies,
+            "ua": ua,
+            "pass_o": pass_o,
             "png": png,
             "ready": True,
             "gen": _qr_generation,
@@ -4081,10 +4097,13 @@ async def _qr_login_poll_once():
     lp_url = snap.get("lp_url", "")
     device_id = snap.get("device_id", "")
     headers = {
-        "User-Agent": "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103",
+        "User-Agent": snap.get("ua") or "Mozilla/5.0",
+        "Accept-Encoding": "gzip",
+        "Content-Type": "application/x-www-form-urlencoded",
         "Connection": "keep-alive",
     }
-    s = aiohttp.ClientSession(cookies=snap.get("cookies") or None)
+    # 上游同款：长轮询用全新无 cookie 会话（lp 链接自带票据）
+    s = aiohttp.ClientSession()
     try:
         timeout = aiohttp.ClientTimeout(total=25)
         async with s.get(lp_url, headers=headers, ssl=False, timeout=timeout) as r:
@@ -4112,33 +4131,41 @@ async def _qr_login_poll_once():
             if _qr_state.get("gen") != gen:
                 log.info("二维码已刷新，丢弃上一张码的扫码结果")
                 return {"ok": True, "done": False, "msg": "等待扫码中..."}
-            # Step 3: 获取 serviceToken
+            # Step 3: 跟随 location 回调（sts），并把回调会话里的全部 cookie 吸进票档案
+            # —— 上游 qrcode_login.py 的 pass_o/serviceToken 就是这么进 auth.json 的，
+            # 这张"全套护照档案"才是 xiaomusic 免死锚点的真正形态。
             callback_url = lp_data.get("location", "")
             if callback_url:
                 async with s.get(callback_url, headers=headers, ssl=False) as r:
-                    pass
-            sts_cookies = {k: v.value for k, v in
-                           s.cookie_jar.filter_cookies(
-                               __import__('yarl').URL('https://api2.mina.mi.com/')).items()}
-            service_token = sts_cookies.get("serviceToken", "")
-            if not service_token:
-                service_token = lp_data.get("serviceToken", "")
-
-            # 保存 auth 数据
-            auth_data = {
-                "passToken": lp_data["passToken"],
-                "userId": str(lp_data["userId"]),
-                "deviceId": device_id,
-                "ssecurity": lp_data.get("ssecurity", lp_data.get("psecurity", "")),
-                "serviceToken": service_token,
-            }
+                    await r.read()
+            auth_data = {}
+            for key in ("psecurity", "nonce", "ssecurity", "passToken", "userId", "cUserId"):
+                if key in lp_data:
+                    auth_data[key] = lp_data[key]
+            try:
+                auth_data.update({c.key: c.value for c in s.cookie_jar})
+            except Exception:
+                pass
+            auth_data["userId"] = str(auth_data.get("userId", ""))
+            auth_data["deviceId"] = device_id
+            auth_data["ua"] = snap.get("ua", "")
+            auth_data["expireTime"] = int((time.time() + 30 * 86400) * 1000)
+            auth_data["saveTime"] = int(time.time() * 1000)
+            service_token = auth_data.get("serviceToken", "") or lp_data.get("serviceToken", "")
+            auth_data.setdefault("serviceToken", service_token)
             AUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(AUTH_PATH, "w", encoding="utf-8") as f:
                 json.dump(auth_data, f, ensure_ascii=False)
             # 扫码 = 人工认证，golden 快照只在这样的时刻更新（参考 xiaomusic）
             _write_golden(auth_data, "扫码登录")
             # 保存 .mi.token
-            token_data = {**auth_data, "micoapi": [auth_data["ssecurity"], service_token]}
+            ssecurity_val = auth_data.get("ssecurity", auth_data.get("psecurity", ""))
+            token_data = {
+                "passToken": auth_data["passToken"],
+                "userId": auth_data["userId"],
+                "deviceId": device_id,
+                "micoapi": [ssecurity_val, service_token],
+            }
             TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(TOKEN_PATH, "w", encoding="utf-8") as f:
                 json.dump(token_data, f, ensure_ascii=False)
