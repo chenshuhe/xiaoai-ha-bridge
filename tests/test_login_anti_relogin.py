@@ -84,12 +84,15 @@ class TestNoPasswordFallback(unittest.TestCase):
         root = Path(self._tmp.name)
         bridge.AUTH_PATH = root / "auth.json"
         bridge.TOKEN_PATH = root / ".mi.token"
+        self._old_golden = bridge.GOLDEN_PATH
+        bridge.GOLDEN_PATH = root / "auth.golden.json"
         bridge._login_blocked_until = 0.0
         bridge._login_block_reason = ""
 
     def tearDown(self):
         bridge._login_blocked_until = self._saved
         bridge.AUTH_PATH, bridge.TOKEN_PATH = self._saved_paths
+        bridge.GOLDEN_PATH = self._old_golden
         self._tmp.cleanup()
 
     def test_expired_pass_token_never_falls_back_to_password(self):
@@ -134,11 +137,14 @@ class TestPassTokenFromJar(unittest.TestCase):
         root = Path(self._tmp.name)
         bridge.AUTH_PATH = root / "auth.json"
         bridge.TOKEN_PATH = root / ".mi.token"
+        self._old_golden = bridge.GOLDEN_PATH
+        bridge.GOLDEN_PATH = root / "auth.golden.json"
         bridge._login_blocked_until = 0.0
 
     def tearDown(self):
         bridge._login_blocked_until = self._saved_block
         bridge.AUTH_PATH, bridge.TOKEN_PATH = self._saved_paths
+        bridge.GOLDEN_PATH = self._old_golden
         self._tmp.cleanup()
 
     def test_returns_pass_token_from_cookie_jar(self):
