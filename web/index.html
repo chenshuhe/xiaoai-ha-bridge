@@ -1358,7 +1358,7 @@ function xiaomiMeta(s){
     return {
       txt:(stale||unverified)?'待确认':'正常',
       dot:(stale||unverified)?'warn':'ok',
-      note:unverified?('⚠ 登录凭据尚未校验（当前会话可用），点「搜索设备」立即校验'):
+      note:unverified?(s.xiaomi_source==='凭据校验'&&s.xiaomi_detail?('⚠ '+s.xiaomi_detail):'⚠ 登录凭据尚未校验（当前会话可用），点「搜索设备」立即校验'):
            (stale?('⚠ 登录凭据已 '+fmtAge(age)+'未校验（会话仍可用），点「搜索设备」立即校验'):
                   (at?('上次校验 '+at):'')),
       title:(s.xiaomi_detail||'')+(at?((s.xiaomi_detail?' · ':'')+'最近检测 '+at):'')

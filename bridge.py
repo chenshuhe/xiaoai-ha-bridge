@@ -3208,7 +3208,10 @@ async def test_xiaomi(req: TestXiaomiRequest):
 
         hint = _login_failure_hint(diag["attempts"], sources)
         if need_credential_check and bridge_state.get("xiaomi_ok") is True:
-            msg = "登录凭据（passToken）本次校验未通过；当前会话仍可用，不影响桥接运行，建议重新扫码以恢复自动续期能力。"
+            reason = (_login_block_reason or "").split("，请到")[0].strip()[:80] or "passToken 已失效"
+            detail = f"当前会话可用，但自动重登凭据未通过（{reason}），需重新扫码"
+            _set_xiaomi_health(True, detail, "凭据校验", verified=False)
+            msg = f"登录凭据校验未通过（{reason}）；当前会话仍可用，不影响桥接运行。请重新扫码以恢复自动重登能力。"
         else:
             msg = "未找到有效登录态（可能触发了风控冷却或凭据已失效），请重新扫码登录。"
         return {"ok": False, "devices": [], "method": "failed", "diag": diag,

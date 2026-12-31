@@ -964,5 +964,27 @@ class TestXiaomiVerificationBadge(_BaseTest):
         login_spy.assert_not_called()
 
 
+class TestXiaomiVerifyFailureReason(_BaseTest):
+    def test_failed_pass_token_verify_explains_reason_without_marking_offline(self):
+        bridge._save_auth_and_token(SimpleNamespace(token={
+            "userId": "42", "passToken": "PT-DEAD", "micoapi": ["s", "ST-OK"], "deviceId": "D",
+        }))
+        bridge.save_config({"xiaomi": {"cookie_text": "", "password": ""}, "intent_rules": []})
+        bridge.bridge_state["xiaomi_ok"] = True
+        bridge.bridge_state["xiaomi_credentials_verified"] = False
+
+        async def fail_login(self, sid="micoapi", **kw):
+            bridge._login_block_reason = "passToken 已失效（code=70016: 登录验证失败）"
+            return False
+
+        with mock.patch("miservice.MiAccount.login", new=fail_login):
+            res = arun(bridge.test_xiaomi(bridge.TestXiaomiRequest(use_saved=True)))
+        self.assertFalse(res["ok"])
+        self.assertIn("70016", res["msg"])
+        self.assertTrue(bridge.bridge_state["xiaomi_ok"], "凭据校验失败不能把仍可用的会话误标掉线")
+        self.assertIn("70016", bridge.bridge_state["xiaomi_detail"])
+        self.assertFalse(bridge.bridge_state["xiaomi_credentials_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
