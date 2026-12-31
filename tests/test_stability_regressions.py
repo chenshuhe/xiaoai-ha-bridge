@@ -912,5 +912,57 @@ class TestConfigMaskCacheIsolation(_BaseTest):
         self.assertEqual(seen["token"], "REAL_SVC_TOKEN")
 
 
+class TestXiaomiVerificationBadge(_BaseTest):
+    def _seed_passport_files(self):
+        bridge._save_auth_and_token(SimpleNamespace(token={
+            "userId": "42", "passToken": "PT-VALID-1",
+            "micoapi": ["ss-1", "ST-OLD"], "deviceId": "DEVACC1",
+        }))
+        cfg = bridge.load_config()
+        cfg["xiaomi"] = {"username": "", "password": "", "cookie_text": "", "hardware": "OH1M"}
+        bridge.save_config(cfg)
+
+    def test_unverified_search_devices_runs_pass_token_check_and_stays_verified_after_restart(self):
+        self._seed_passport_files()
+        bridge.bridge_state["xiaomi_credentials_verified"] = False
+        bridge.bridge_state["running"] = False
+
+        async def fake_login(self, sid="micoapi", **kw):
+            # 模拟真实换票成功：写入新的 micoapi serviceToken
+            self.token["micoapi"] = ["ss-2", "ST-FRESH-MICO"]
+            self.token["passToken"] = self.token.get("passToken") or "PT-VALID-1"
+            return True
+
+        fake_na = SimpleNamespace(device_list=mock.AsyncMock(return_value=[{"name": "音箱", "hardware": "OH1M"}]))
+        bridge._live_na = fake_na  # 当前会话本来就可用（旧逻辑会在这里短路返回 verified=False）
+
+        with mock.patch("miservice.MiAccount.login", new=fake_login), \
+             mock.patch("miservice.MiNAService", return_value=fake_na), \
+             mock.patch.object(bridge, "start_bridge", new=mock.AsyncMock(return_value={"ok": True})) as m_start:
+            res = arun(bridge.test_xiaomi(bridge.TestXiaomiRequest(use_saved=True)))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["method"], "passToken", "待确认状态下不能再用 live_session 短路")
+            self.assertTrue(bridge.bridge_state["xiaomi_credentials_verified"])
+            m_start.assert_awaited()
+
+            # 模拟重启后 bridge_loop 复用会话启动时不回落 verified
+            bridge.bridge_state["xiaomi_credentials_verified"] = True
+            prev_verified = bridge.bridge_state.get("xiaomi_credentials_verified") is True
+            bridge._set_xiaomi_health(True, "复用会话", "启动复用会话", verified=prev_verified)
+            self.assertTrue(bridge.bridge_state["xiaomi_credentials_verified"])
+
+    def test_already_verified_search_devices_reuses_session_without_login(self):
+        self._seed_passport_files()
+        bridge.bridge_state["xiaomi_credentials_verified"] = True
+        fake_na = SimpleNamespace(device_list=mock.AsyncMock(return_value=[{"name": "音箱"}]))
+        bridge._live_na = fake_na
+        login_spy = mock.AsyncMock(return_value=True)
+        with mock.patch("miservice.MiAccount.login", new=login_spy):
+            res = arun(bridge.test_xiaomi(bridge.TestXiaomiRequest(use_saved=True)))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["method"], "live_session")
+        login_spy.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

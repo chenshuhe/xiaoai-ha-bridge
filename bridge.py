@@ -1682,8 +1682,12 @@ async def bridge_loop():
 
         _save_auth_and_token(account)
         if reused_session:
-            _set_xiaomi_health(True, "复用已有会话（登录凭据未单独校验，点「搜索设备」可立即校验）",
-                               "启动复用会话", verified=False)
+            prev_verified = bridge_state.get("xiaomi_credentials_verified") is True
+            _set_xiaomi_health(
+                True,
+                "已有会话可用，登录凭据此前已校验通过" if prev_verified
+                else "复用已有会话（登录凭据未单独校验，点「搜索设备」可立即校验）",
+                "启动复用会话", verified=prev_verified)
         else:
             _set_xiaomi_health(True, "启动登录成功", "启动登录", verified=True)
         if na is None:
@@ -3107,9 +3111,13 @@ async def test_xiaomi(req: TestXiaomiRequest):
                 "msg": "上一次设备查询仍在进行中，请稍候再试",
                 "hint": "请勿连续点击「搜索设备」，每次点击都会与桥接器共用同一会话。"}
     async with _test_xiaomi_lock:
-        # 1) 复用现有可用会话，不重新登录（避免点一次搜索就换票顶掉自己）
-        candidate = _live_na
-        for use_shared in (False, True):
+        # 1) 仅当登录凭据已校验通过（绿色「正常」）时才直接复用会话查设备；
+        # 若处于「待确认」(verified=False/None)，必须继续往下做 passToken 校验，
+        # 否则用户按提示点「搜索设备」永远只会命中复用分支、永远卡在待确认。
+        need_credential_check = bridge_state.get("xiaomi_credentials_verified") is not True
+        diag["strategy"] = "verify_credentials" if need_credential_check else "reuse_session"
+        candidate = _live_na if not need_credential_check else None
+        for use_shared in (() if need_credential_check else (False, True)):
             target_na = candidate
             if target_na is None and use_shared:
                 try:
@@ -3175,7 +3183,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
             tried.append("passToken")
             devices = await _login_with_session("passToken", token_base)
             if devices is not None:
-                return _finish_search_devices(devices, "passToken", diag, started)
+                return await _finish_search_devices(devices, "passToken", diag, started)
         if cookie_text:
             from http.cookies import SimpleCookie
             sc = SimpleCookie()
@@ -3190,18 +3198,21 @@ async def test_xiaomi(req: TestXiaomiRequest):
                 tried.append("cookie")
                 devices = await _login_with_session("cookie", ct_token)
                 if devices is not None:
-                    return _finish_search_devices(devices, "cookie", diag, started)
+                    return await _finish_search_devices(devices, "cookie", diag, started)
         if username and password and "passToken" not in tried and "cookie" not in tried:
             if _login_cooldown_remaining() <= 0:
                 devices = await _login_with_session(
                     "password", {"deviceId": token_base.get("deviceId", "")})
                 if devices is not None:
-                    return _finish_search_devices(devices, "password", diag, started)
+                    return await _finish_search_devices(devices, "password", diag, started)
 
         hint = _login_failure_hint(diag["attempts"], sources)
+        if need_credential_check and bridge_state.get("xiaomi_ok") is True:
+            msg = "登录凭据（passToken）本次校验未通过；当前会话仍可用，不影响桥接运行，建议重新扫码以恢复自动续期能力。"
+        else:
+            msg = "未找到有效登录态（可能触发了风控冷却或凭据已失效），请重新扫码登录。"
         return {"ok": False, "devices": [], "method": "failed", "diag": diag,
-                "msg": "未找到有效登录态（可能触发了风控冷却或凭据已失效），请重新扫码登录。",
-                "hint": hint}
+                "msg": msg, "hint": hint}
 
 
 
