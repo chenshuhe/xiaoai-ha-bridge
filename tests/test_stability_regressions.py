@@ -859,5 +859,58 @@ class TestPollCookieJarAndHardware(_BaseTest):
         self.assertEqual(seen[0][0], "DID-REAL-1")
 
 
+class TestConfigMaskCacheIsolation(_BaseTest):
+    def test_get_config_mask_and_post_config_never_persist_masked_token(self):
+        cfg = bridge.load_config()
+        cfg["homeassistant"] = {"url": "http://ha.local:8123", "token": "REAL_HA_TOKEN_999"}
+        bridge.save_config(cfg)
+        bridge._config_cache = {"key": None, "cfg": None}  # 强制从磁盘重读再进缓存
+
+        masked_cfg = arun(bridge.get_config())
+        self.assertEqual(masked_cfg["homeassistant"]["token"], "••••••••")
+        # get_config 脱敏后，缓存和磁盘都必须仍是真实 token
+        self.assertEqual(bridge.load_config()["homeassistant"]["token"], "REAL_HA_TOKEN_999")
+
+        # 直接修改 load_config 返回值也不能改到缓存内部对象
+        leaked = bridge.load_config()
+        leaked["homeassistant"]["token"] = "SHOULD_NOT_LEAK"
+        self.assertEqual(bridge.load_config()["homeassistant"]["token"], "REAL_HA_TOKEN_999")
+
+        # 用面板拿到的脱敏配置直接提交保存，磁盘上仍须为真实 token
+        res = arun(bridge.post_config(bridge.SaveConfigRequest(config=masked_cfg)))
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(bridge.load_config()["homeassistant"]["token"], "REAL_HA_TOKEN_999")
+        on_disk = bridge.yaml.safe_load(bridge.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["homeassistant"]["token"], "REAL_HA_TOKEN_999")
+
+    def test_get_ha_services_falls_back_to_saved_token_on_mask(self):
+        cfg = bridge.load_config()
+        cfg["homeassistant"] = {"url": "http://ha.local:8123", "token": "REAL_SVC_TOKEN"}
+        bridge.save_config(cfg)
+        seen = {}
+
+        class FakeHA:
+            def __init__(self, url, token):
+                seen["url"], seen["token"] = url, token
+                self.base, self.headers = url, {"Authorization": f"Bearer {token}"}
+
+        class FakeResp:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def json(self): return []
+
+        class FakeSess:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            def get(self, *a, **kw): return FakeResp()
+
+        with mock.patch.object(bridge, "HAClient", FakeHA), \
+             mock.patch.object(bridge.aiohttp, "ClientSession", lambda: FakeSess()):
+            res = arun(bridge.get_ha_services(bridge.TestHARequest(url="http://ha.local:8123", token="••••••••")))
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen["token"], "REAL_SVC_TOKEN")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ Web 配置版 | 端口 47521
 """
 
 import asyncio
+import copy
 import base64
 import hashlib
 import hmac
@@ -456,7 +457,7 @@ _update_lock = asyncio.Lock()
 
 # ──────────────── 配置 ────────────────
 def load_config() -> dict:
-    """读取配置。按 inode+mtime+size 缓存，避免每个 HTTP 请求与每条 HA 事件都重读 YAML。
+    """读取配置。按 inode+mtime+size 缓存，每次返回深拷贝避免调用方（如脱敏）污染缓存。
 
     文件损坏（例如外部进程非原子写入）时返回最近一次成功加载的配置，不抛异常也不覆盖用户文件。
     """
@@ -466,10 +467,10 @@ def load_config() -> dict:
     except FileNotFoundError:
         default = _default_config()
         save_config(default)
-        return default
+        return copy.deepcopy(default)
     key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size, st.st_ino)
     if _config_cache.get("key") == key and isinstance(_config_cache.get("cfg"), dict):
-        return _config_cache["cfg"]
+        return copy.deepcopy(_config_cache["cfg"])
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
@@ -479,11 +480,11 @@ def load_config() -> dict:
         cached = _config_cache.get("cfg")
         if isinstance(cached, dict):
             log.error("读取配置失败，暂时沿用上次有效配置: %s", e)
-            return cached
+            return copy.deepcopy(cached)
         log.error("读取配置失败且无缓存可用: %s", e)
         return {}
-    _config_cache = {"key": key, "cfg": data}
-    return data
+    _config_cache = {"key": key, "cfg": copy.deepcopy(data)}
+    return copy.deepcopy(data)
 
 
 
@@ -499,10 +500,10 @@ def save_config(cfg: dict):
         st = CONFIG_PATH.stat()
         _config_cache = {
             "key": (str(CONFIG_PATH), st.st_mtime_ns, st.st_size, st.st_ino),
-            "cfg": cfg,
+            "cfg": copy.deepcopy(cfg),
         }
     except OSError:
-        _config_cache = {"key": None, "cfg": cfg}
+        _config_cache = {"key": None, "cfg": copy.deepcopy(cfg)}
 
 
 
@@ -4780,7 +4781,12 @@ async def test_ha(req: TestHARequest):
 
 @app.post("/api/ha/services")
 async def get_ha_services(req: TestHARequest):
-    ha = HAClient(req.url, req.token)
+    saved = load_config().get("homeassistant", {}) or {}
+    url = (req.url or "").strip() or saved.get("url", "")
+    token = (req.token or "").strip()
+    if not token or token == "••••••••":
+        token = saved.get("token", "")
+    ha = HAClient(url, token)
     async with aiohttp.ClientSession() as s:
         try:
             async with s.get(
