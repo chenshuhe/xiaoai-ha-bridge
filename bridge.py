@@ -2940,6 +2940,7 @@ class TestXiaomiRequest(BaseModel):
     password: str = ""
     use_saved: bool = False
     cookie_text: str = ""
+    verify: bool = False  # True=强制做一次 passToken/登录校验；False=未校验时才强制、已校验则复用会话
 
 
 # 70016 错误码的友好提示映射
@@ -3114,7 +3115,7 @@ async def test_xiaomi(req: TestXiaomiRequest):
         # 1) 仅当登录凭据已校验通过（绿色「正常」）时才直接复用会话查设备；
         # 若处于「待确认」(verified=False/None)，必须继续往下做 passToken 校验，
         # 否则用户按提示点「搜索设备」永远只会命中复用分支、永远卡在待确认。
-        need_credential_check = bridge_state.get("xiaomi_credentials_verified") is not True
+        need_credential_check = req.verify or bridge_state.get("xiaomi_credentials_verified") is not True
         diag["strategy"] = "verify_credentials" if need_credential_check else "reuse_session"
         candidate = _live_na if not need_credential_check else None
         for use_shared in (() if need_credential_check else (False, True)):
@@ -3131,7 +3132,10 @@ async def test_xiaomi(req: TestXiaomiRequest):
                 devices = await asyncio.wait_for(target_na.device_list(), timeout=20) or []
                 record("live_session", True)
                 bridge_state["xiaomi_session_ok"] = True
-                _set_xiaomi_health(True, "会话有效", "设备查询", verified=False)
+                # 能进入此分支说明此前已通过凭据校验（或显式非强制校验），
+                # 查询设备成功不能把 verified=True 降级回 False，否则扫码后前端
+                # 自动调 searchDevices() 会在零点几秒内把绿灯又改回「待确认」。
+                _set_xiaomi_health(True, "当前会话可用（登录凭据已校验）", "设备查询", verified=True)
                 return {"ok": True, "devices": devices, "method": "live_session",
                         "msg": f"复用当前会话成功，发现 {len(devices)} 台设备", "diag": diag}
             except Exception as e:

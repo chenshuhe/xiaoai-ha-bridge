@@ -986,5 +986,30 @@ class TestXiaomiVerifyFailureReason(_BaseTest):
         self.assertFalse(bridge.bridge_state["xiaomi_credentials_verified"])
 
 
+class TestVerifiedSurvivesSearchDevices(_BaseTest):
+    def test_search_devices_after_qr_does_not_downgrade_verified_to_false(self):
+        bridge._save_auth_and_token(SimpleNamespace(token={
+            "userId": "42", "passToken": "PT-QR-FRESH", "micoapi": ["s", "ST-QR"], "deviceId": "D",
+        }))
+        bridge.save_config({"xiaomi": {"cookie_text": "", "password": ""}, "intent_rules": []})
+        # 模拟扫码成功那一刻：verified=True
+        bridge._set_xiaomi_health(True, "扫码登录成功，已建立 micoapi 会话", "扫码登录", verified=True)
+        self.assertFalse(arun(bridge.get_status())["xiaomi_stale"])
+
+        # 前端 pollQrLogin 成功后自动调 searchDevices() -> live_session 分支
+        fake_na = SimpleNamespace(device_list=mock.AsyncMock(return_value=[{"name": "音箱"}]))
+        bridge._live_na = fake_na
+        res = arun(bridge.test_xiaomi(bridge.TestXiaomiRequest(use_saved=True)))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["method"], "live_session")
+        self.assertTrue(bridge.bridge_state["xiaomi_credentials_verified"],
+                        "复用会话查询不能把 verified=True 降级为 False")
+        st = arun(bridge.get_status())
+        self.assertFalse(st["xiaomi_stale"])
+        # 再点一次也不会变回待确认
+        arun(bridge.test_xiaomi(bridge.TestXiaomiRequest(use_saved=True)))
+        self.assertTrue(bridge.bridge_state["xiaomi_credentials_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
